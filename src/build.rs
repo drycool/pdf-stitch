@@ -163,31 +163,16 @@ pub fn build_pdf(
         error(format!("Не удалось записать «{}»: {e}", tmp_path.display()))
     })?;
 
+    // Замена атомарная на уровне ОС: std::fs::rename заменяет существующий
+    // файл и на Unix, и на Windows (MoveFileExW с REPLACE_EXISTING). Поэтому
+    // старый результат не удаляем сами: при любом сбое он остаётся целым,
+    // а временный файл убирается.
     if let Err(e) = fs::rename(&tmp_path, output) {
-        // На Windows rename не заменяет существующий файл. Удаляем старый
-        // только после того, как новый уже полностью записан.
-        if output.exists() {
-            fs::remove_file(output).map_err(|remove_err| {
-                let _ = fs::remove_file(&tmp_path);
-                error(format!(
-                    "Не удалось заменить «{}»: {e}; удаление старого файла тоже не удалось: {remove_err}",
-                    output.display()
-                ))
-            })?;
-            fs::rename(&tmp_path, output).map_err(|rename_err| {
-                let _ = fs::remove_file(&tmp_path);
-                error(format!(
-                    "Не удалось записать «{}»: {rename_err}",
-                    output.display()
-                ))
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(error(format!(
-                "Не удалось записать «{}»: {e}",
-                output.display()
-            )));
-        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error(format!(
+            "Не удалось записать «{}»: {e}",
+            output.display()
+        )));
     }
 
     let bytes = fs::metadata(output)
@@ -383,9 +368,15 @@ fn copy_pdf_page(
     source_page_number: u32,
 ) -> Result<ObjectId, BuildError> {
     let mut page_dict = materialize_inherited(source, source_page_id, source_path)?;
-    if page_dict.get(b"MediaBox").is_err() {
+    // MediaBox может отсутствовать, быть null или ссылкой на null — по
+    // ISO 32000-1 это одно и то же. Без корректного массива из четырёх
+    // чисел с ненулевой площадью страницу нельзя безопасно перенести.
+    if !page_dict
+        .get(b"MediaBox")
+        .is_ok_and(|object| is_valid_media_box(source, object))
+    {
         return Err(error(format!(
-            "У страницы {} файла «{}» нет MediaBox — файл повреждён",
+            "У страницы {} файла «{}» нет корректного MediaBox — файл повреждён",
             source_page_number,
             source_path.display()
         )));
@@ -462,8 +453,9 @@ fn materialize_inherited(
             )));
         }
         for key in [b"MediaBox".as_slice(), b"CropBox", b"Resources", b"Rotate"] {
-            if !page.has(key)
+            if is_absent(source, &page, key)
                 && let Ok(value) = parent.get(key)
+                && !matches!(resolve_object(source, value), None | Some(Object::Null))
             {
                 page.set(key.to_vec(), value.clone());
             }
@@ -483,6 +475,51 @@ fn resolve_dict<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Diction
         Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_dict().ok()),
         other => other.as_dict().ok(),
     }
+}
+
+/// Разрешить ссылку на объект (одна ступень). `None` — ссылка битая.
+fn resolve_object<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
+    match object {
+        Object::Reference(id) => doc.get_object(*id).ok(),
+        other => Some(other),
+    }
+}
+
+/// Ключ отсутствует или равен null (в том числе через ссылку). По
+/// ISO 32000-1 значение null в словаре эквивалентно отсутствующему ключу.
+fn is_absent(doc: &Document, dictionary: &Dictionary, key: &[u8]) -> bool {
+    match dictionary.get(key) {
+        Ok(object) => matches!(resolve_object(doc, object), None | Some(Object::Null)),
+        Err(_) => true,
+    }
+}
+
+fn resolve_number(doc: &Document, object: &Object) -> Option<f64> {
+    match resolve_object(doc, object)? {
+        Object::Integer(value) => Some(*value as f64),
+        Object::Real(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// MediaBox — массив из четырёх чисел с ненулевой площадью.
+fn is_valid_media_box(doc: &Document, object: &Object) -> bool {
+    let Some(Object::Array(items)) = resolve_object(doc, object) else {
+        return false;
+    };
+    if items.len() != 4 {
+        return false;
+    }
+    let mut numbers = [0.0f64; 4];
+    for (slot, item) in numbers.iter_mut().zip(items) {
+        match resolve_number(doc, item) {
+            Some(value) => *slot = value,
+            None => return false,
+        }
+    }
+    let width = (numbers[2] - numbers[0]).abs();
+    let height = (numbers[3] - numbers[1]).abs();
+    width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()
 }
 
 fn resolve_integer(doc: &Document, object: &Object) -> Option<i64> {
@@ -575,7 +612,20 @@ mod tests {
         dir
     }
 
-    fn make_pdf(path: &Path, media_box: [i64; 4], inherited: bool, rotate: i64) {
+    fn box_array(media_box: [i64; 4]) -> Vec<Object> {
+        media_box
+            .iter()
+            .map(|value| Object::Integer(*value))
+            .collect()
+    }
+
+    /// Создать одностраничный PDF; `setup_page` и `setup_pages` добавляют
+    /// нужные ключи на страницу и на узел Pages соответственно.
+    fn make_pdf_with(
+        path: &Path,
+        setup_page: impl FnOnce(&mut Dictionary),
+        setup_pages: impl FnOnce(&mut Dictionary),
+    ) {
         let mut doc = Document::with_version("1.7");
         let pages_id = doc.new_object_id();
         let content_id = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
@@ -584,38 +634,14 @@ mod tests {
             "Parent" => pages_id,
             "Contents" => content_id,
         };
-        if !inherited {
-            page.set(
-                "MediaBox",
-                vec![
-                    Object::Integer(0),
-                    Object::Integer(0),
-                    Object::Integer(media_box[2]),
-                    Object::Integer(media_box[3]),
-                ],
-            );
-        }
-        if rotate != 0 {
-            page.set("Rotate", Object::Integer(rotate));
-        }
+        setup_page(&mut page);
         let page_id = doc.add_object(page);
         let mut pages = dictionary! {
             "Type" => "Pages",
             "Kids" => vec![Object::Reference(page_id)],
             "Count" => 1i64,
         };
-        if inherited {
-            // MediaBox лежит на узле Pages, а не на самой странице.
-            pages.set(
-                "MediaBox",
-                vec![
-                    Object::Integer(0),
-                    Object::Integer(0),
-                    Object::Integer(media_box[2]),
-                    Object::Integer(media_box[3]),
-                ],
-            );
-        }
+        setup_pages(&mut pages);
         doc.objects.insert(pages_id, Object::Dictionary(pages));
         let catalog_id = doc.add_object(dictionary! {
             "Type" => "Catalog",
@@ -623,6 +649,39 @@ mod tests {
         });
         doc.trailer.set("Root", catalog_id);
         doc.save(path).unwrap();
+    }
+
+    fn make_pdf(path: &Path, media_box: [i64; 4], inherited: bool, rotate: i64) {
+        make_pdf_with(
+            path,
+            move |page| {
+                if !inherited {
+                    page.set("MediaBox", box_array(media_box));
+                }
+                if rotate != 0 {
+                    page.set("Rotate", Object::Integer(rotate));
+                }
+            },
+            move |pages| {
+                if inherited {
+                    // MediaBox лежит на узле Pages, а не на самой странице.
+                    pages.set("MediaBox", box_array(media_box));
+                }
+            },
+        );
+    }
+
+    fn page_box_values(doc: &Document, key: &[u8]) -> Vec<i64> {
+        let page_id = *doc.get_pages().values().next().unwrap();
+        doc.get_dictionary(page_id)
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_i64().unwrap())
+            .collect()
     }
 
     #[test]
@@ -743,5 +802,211 @@ mod tests {
     #[test]
     fn count_pages_rejects_missing_file() {
         assert!(pdf_page_count(Path::new("/nonexistent/pdf-stitch.pdf")).is_err());
+    }
+
+    #[test]
+    fn inherited_attributes_are_resolved_and_rotation_is_added() {
+        let dir = unique_dir("attributes");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(
+            &source,
+            |_| {},
+            |pages| {
+                pages.set("MediaBox", box_array([0, 0, 200, 300]));
+                pages.set("CropBox", box_array([10, 20, 110, 220]));
+                pages.set("Rotate", Object::Integer(90));
+                pages.set("Resources", Object::Dictionary(dictionary! {}));
+            },
+        );
+
+        let mut page = PageRef::pdf(&source, 0);
+        page.rotate_cw();
+        build_pdf(&[page], &BuildOptions::default(), &output).unwrap();
+
+        let doc = Document::load(&output).unwrap();
+        assert_eq!(page_box_values(&doc, b"MediaBox"), vec![0, 0, 200, 300]);
+        assert_eq!(page_box_values(&doc, b"CropBox"), vec![10, 20, 110, 220]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 180);
+        assert!(page.get(b"Resources").is_ok());
+    }
+
+    #[test]
+    fn missing_media_box_is_an_error() {
+        let dir = unique_dir("no-box");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(&source, |_| {}, |_| {});
+
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("MediaBox"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn null_media_box_means_absent_and_is_inherited() {
+        let dir = unique_dir("null-inherit");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(
+            &source,
+            |page| {
+                page.set("MediaBox", Object::Null);
+            },
+            |pages| {
+                pages.set("MediaBox", box_array([0, 0, 150, 150]));
+            },
+        );
+
+        build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap();
+        let doc = Document::load(&output).unwrap();
+        assert_eq!(page_box_values(&doc, b"MediaBox"), vec![0, 0, 150, 150]);
+    }
+
+    #[test]
+    fn null_only_media_box_is_an_error() {
+        let dir = unique_dir("null-box");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(
+            &source,
+            |_| {},
+            |pages| {
+                pages.set("MediaBox", Object::Null);
+            },
+        );
+
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("MediaBox"), "{error}");
+    }
+
+    #[test]
+    fn zero_area_media_box_is_an_error() {
+        let dir = unique_dir("zero-box");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(
+            &source,
+            |page| {
+                page.set("MediaBox", box_array([0, 0, 0, 100]));
+            },
+            |_| {},
+        );
+
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("корректного MediaBox"), "{error}");
+    }
+
+    #[test]
+    fn broken_reference_is_an_error() {
+        let dir = unique_dir("broken-ref");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_pdf_with(
+            &source,
+            |page| {
+                page.set("MediaBox", box_array([0, 0, 100, 100]));
+                page.set("Contents", Object::Reference((9999, 0)));
+            },
+            |_| {},
+        );
+
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("Битая ссылка"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn encrypted_pdf_is_rejected() {
+        let dir = unique_dir("encrypted");
+        let source = dir.join("source.pdf");
+        make_pdf(&source, [0, 0, 100, 100], false, 0);
+
+        let mut doc = Document::load(&source).unwrap();
+        let encrypt_id = doc.add_object(dictionary! { "Filter" => "Standard" });
+        doc.trailer.set("Encrypt", Object::Reference(encrypt_id));
+        doc.save(&source).unwrap();
+
+        let error = pdf_page_count(&source).unwrap_err();
+        assert!(error.contains("паролем"), "{error}");
+        let output = dir.join("out.pdf");
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("паролем"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn failed_build_keeps_existing_output_and_removes_temp() {
+        let dir = unique_dir("keep-old");
+        let output = dir.join("out.pdf");
+        fs::write(&output, b"OLD-RESULT").unwrap();
+
+        let missing = dir.join("missing.png");
+        let error = build_pdf(
+            &[PageRef::image(&missing)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("Не удалось открыть"), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"OLD-RESULT");
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn successful_build_replaces_existing_output() {
+        let dir = unique_dir("replace");
+        let source = dir.join("source.pdf");
+        make_pdf(&source, [0, 0, 100, 100], false, 0);
+        let output = dir.join("out.pdf");
+        fs::write(&output, b"OLD-RESULT").unwrap();
+
+        build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap();
+        assert!(fs::read(&output).unwrap().starts_with(b"%PDF"));
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    fn dir_has_temp(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
     }
 }
