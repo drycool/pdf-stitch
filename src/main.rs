@@ -1,3 +1,24 @@
-fn main() {
-    println!("pdf-stitch: заготовка");
+mod app;
+
+use std::path::PathBuf;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    // Файлы и папки можно передать аргументами: это удобно для «Открыть с
+    // помощью…» из файлового менеджера и для скриншотов.
+    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_title("PDF Stitch"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PDF Stitch",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial_paths)))),
+    )
 }
