@@ -673,15 +673,12 @@ mod tests {
 
     fn page_box_values(doc: &Document, key: &[u8]) -> Vec<i64> {
         let page_id = *doc.get_pages().values().next().unwrap();
-        doc.get_dictionary(page_id)
-            .unwrap()
-            .get(key)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item.as_i64().unwrap())
-            .collect()
+        let value = doc.get_dictionary(page_id).unwrap().get(key).unwrap();
+        let array = match value {
+            Object::Reference(id) => doc.get_object(*id).unwrap().as_array().unwrap(),
+            other => other.as_array().unwrap(),
+        };
+        array.iter().map(|item| item.as_i64().unwrap()).collect()
     }
 
     #[test]
@@ -1001,6 +998,86 @@ mod tests {
         .unwrap();
         assert!(fs::read(&output).unwrap().starts_with(b"%PDF"));
         assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn failed_rename_keeps_old_output_and_removes_temp() {
+        let dir = unique_dir("rename-fail");
+        let source = dir.join("source.pdf");
+        make_pdf(&source, [0, 0, 100, 100], false, 0);
+
+        // Цель — существующий непустой каталог: сборка доходит до записи
+        // временного файла, а rename файла поверх каталога обязан упасть.
+        let output = dir.join("target.pdf");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("marker"), b"OLD").unwrap();
+
+        let error = build_pdf(
+            &[PageRef::pdf(&source, 0)],
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("Не удалось записать"), "{error}");
+        assert_eq!(fs::read(output.join("marker")).unwrap(), b"OLD");
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    /// Страница, у которой MediaBox/CropBox/Rotate — null через ссылку, а
+    /// значения лежат на узле Pages, причём MediaBox и CropBox — тоже
+    /// косвенные ссылки на массивы.
+    fn make_indirect_pdf(path: &Path) {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let media_box_id = doc.add_object(Object::Array(box_array([0, 0, 300, 300])));
+        let crop_box_id = doc.add_object(Object::Array(box_array([10, 20, 110, 220])));
+        let null_id = doc.add_object(Object::Null);
+
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "MediaBox" => Object::Reference(null_id),
+            "CropBox" => Object::Reference(null_id),
+            "Rotate" => Object::Reference(null_id),
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1i64,
+                "MediaBox" => Object::Reference(media_box_id),
+                "CropBox" => Object::Reference(crop_box_id),
+                "Rotate" => Object::Integer(180),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    #[test]
+    fn indirect_null_means_absent_and_references_are_resolved() {
+        let dir = unique_dir("indirect");
+        let source = dir.join("source.pdf");
+        let output = dir.join("out.pdf");
+        make_indirect_pdf(&source);
+
+        let mut page = PageRef::pdf(&source, 0);
+        page.rotate_cw();
+        build_pdf(&[page], &BuildOptions::default(), &output).unwrap();
+
+        let doc = Document::load(&output).unwrap();
+        assert_eq!(page_box_values(&doc, b"MediaBox"), vec![0, 0, 300, 300]);
+        assert_eq!(page_box_values(&doc, b"CropBox"), vec![10, 20, 110, 220]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 270);
     }
 
     fn dir_has_temp(dir: &Path) -> bool {
