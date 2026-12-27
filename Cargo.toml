@@ -1,0 +1,38 @@
+[package]
+name = "pdf-stitch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Минимальный локальный просмотрщик и сборщик PDF: сканы, фото и готовые документы в одном окне"
+publish = false
+
+[dependencies]
+# Нативный GUI. Berём renderer glow (OpenGL/GLES), а не wgpu: он проще
+# запускается на Raspberry Pi и в нетребовательных к GPU окружениях.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+# Системные диалоги выбора файлов и сохранения. На Linux — через XDG portal.
+rfd = "0.18.0"
+# Декодирование картинок. Кодеки перечислены явно, чтобы не тащить лишнее.
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
+# Разбор PDF и запись результата: копирование страниц и сборка документа.
+lopdf = "0.48.0"
+# Чистый Rust-рендерер страниц PDF: одна бинарная сборка без C-библиотек.
+hayro = "0.10.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
