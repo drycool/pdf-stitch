@@ -1,6 +1,7 @@
 # PDF Stitch
 
 [![CI](https://github.com/drycool/pdf-stitch/actions/workflows/ci.yml/badge.svg)](https://github.com/drycool/pdf-stitch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Версия **0.3.0**. Исходники и релизы — [drycool/pdf-stitch](https://github.com/drycool/pdf-stitch).
 
@@ -256,6 +257,12 @@ docs/source/    стенограмма чата и исходный код Gemin
 страницей и сохранённая как источник идей. Там же
 [`gemini-final-main.rs`](docs/source/gemini-final-main.rs) — последний вариант
 кода из чата, от которого начиналась реализация.
+
+## Лицензия
+
+Код проекта распространяется по лицензии [MIT](LICENSE), Copyright (c) 2026 drycool.
+Встроенный шрифт Liberation Sans — по SIL OFL 1.1, текст лицензии в
+[assets/fonts/LICENSE-Liberation.txt](assets/fonts/LICENSE-Liberation.txt).
 
 ## Репозиторий
 

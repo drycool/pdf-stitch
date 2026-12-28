@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 description = "Минимальный локальный просмотрщик и сборщик PDF: сканы, фото и готовые документы в одном окне"
 publish = false
+license = "MIT"
 
 [dependencies]
 # Системные диалоги выбора файлов и сохранения. На Linux — через XDG portal.
