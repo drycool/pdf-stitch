@@ -1,5 +1,9 @@
 # PDF Stitch
 
+[![CI](https://github.com/drycool/pdf-stitch/actions/workflows/ci.yml/badge.svg)](https://github.com/drycool/pdf-stitch/actions/workflows/ci.yml)
+
+Версия **0.3.0**. Исходники и релизы — [drycool/pdf-stitch](https://github.com/drycool/pdf-stitch).
+
 Локальный нативный просмотрщик и сборщик PDF: сканы, фотографии и готовые
 документы в одном окне, сохранить — одним PDF. Один бинарник, без браузера,
 без сети и без сторонних PDF-движков. В Windows-сборке используются
@@ -13,6 +17,13 @@
   на Windows — Win32);
 - сканеры Windows — WIA 2.0 через `pagescan`; печать — `winprint` поверх
   встроенного `Windows.Data.Pdf` и системной очереди печати.
+
+## Скачать
+
+Готовые сборки лежат в [Releases](https://github.com/drycool/pdf-stitch/releases/latest):
+`pdf-stitch-windows-x64.exe` (Windows 10/11 x64) и
+`pdf-stitch-linux-aarch64` (Linux ARM64; нужны X11/Wayland и OpenGL/GLES).
+Контрольные суммы — в `SHA256SUMS`.
 
 Проект вырос из [Gemini-чата](docs/source/gemini-chat-2026-12-27.md) о
 просмотрщике на Rust; стенограмма и исходный вариант кода сохранены в
@@ -183,6 +194,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+Те же проверки выполняет GitHub Actions на Linux и Windows
+(`.github/workflows/ci.yml`).
+
 Юнит-тесты (58) проверяют модель страниц, повороты, явный DPI страницы,
 кадрирование (доли, пиксельные границы, непустоту и влияние на размер
 страницы в итоговом PDF),
@@ -242,3 +256,9 @@ docs/source/    стенограмма чата и исходный код Gemin
 страницей и сохранённая как источник идей. Там же
 [`gemini-final-main.rs`](docs/source/gemini-final-main.rs) — последний вариант
 кода из чата, от которого начиналась реализация.
+
+## Репозиторий
+
+- Исходники: [github.com/drycool/pdf-stitch](https://github.com/drycool/pdf-stitch)
+- Релизы и готовые сборки: [Releases](https://github.com/drycool/pdf-stitch/releases)
+- История изменений: [CHANGELOG.md](CHANGELOG.md)
