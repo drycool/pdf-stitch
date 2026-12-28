@@ -40,9 +40,10 @@
 `pdf-stitch-linux-aarch64` (Linux ARM64; нужны X11/Wayland и OpenGL/GLES).
 Контрольные суммы — в `SHA256SUMS`.
 
-Проект вырос из [Gemini-чата](docs/source/gemini-chat-2026-12-27.md) о
-просмотрщике на Rust; стенограмма и исходный вариант кода сохранены в
-`docs/source/` как есть, рабочая реализация лежит в `src/`.
+Проект вырос из раннего обсуждения просмотрщика на Rust:
+[стенограмма](docs/source/chat-2026-12-27.md) и
+[исходный вариант кода](docs/source/prototype-final-main.rs) сохранены в
+`docs/source/`, рабочая реализация лежит в `src/`.
 
 ![Окно PDF Stitch: список страниц и превью скана](docs/screenshots/interface.png)
 
@@ -288,7 +289,7 @@ src/app.rs      окно: список с миниатюрами, выделен
 src/main.rs     точка входа eframe
 docs/adr/       решения по архитектуре
 docs/vision.md  разбор идей из чата, видение, что дальше
-docs/source/    стенограмма чата и исходный код Gemini как есть
+docs/source/    стенограмма обсуждения и исходный прототип
 ```
 
 Ядро (`lib`) не зависит от окна, кроме типа `egui::ColorImage` для превью,
