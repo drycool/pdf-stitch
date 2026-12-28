@@ -13,6 +13,10 @@ fn main() -> eframe::Result {
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([720.0, 480.0])
             .with_title("PDF Stitch"),
+        // На Windows рисование идёт через wgpu/DirectX: OpenGL 2.0+ есть не
+        // на каждой машине (в частности, в удалённых и сервисных сессиях).
+        #[cfg(windows)]
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 

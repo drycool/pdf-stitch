@@ -33,3 +33,9 @@ GTK/Qt (системные библиотеки и C++-тулчейн), iced/Sli
   `eframe::App::ui`, `egui::Panel`, `ColorImage::resolution`).
 - Диалоги файлов — `rfd` через XDG portal: в голой консоли без portal
   выбор файлов недоступен, остаются drag-and-drop и аргументы CLI.
+
+## Обновление 28.12.2026
+
+Для Windows добавлен рендерер `wgpu` (DirectX): в этой ОС `glow` требует
+OpenGL 2.0+, которого может не быть в сеансе. Linux остаётся на `glow`.
+Подробности — [ADR-0005](0005-windows-wgpu-renderer.md).
