@@ -66,6 +66,17 @@ pub struct BuildReport {
     pub bytes: u64,
 }
 
+/// Отчёт о разбиении списка страниц на несколько PDF.
+#[derive(Clone, Debug)]
+pub struct SplitReport {
+    /// Созданные файлы в порядке частей.
+    pub files: Vec<PathBuf>,
+    /// Сколько всего страниц разложено по файлам.
+    pub pages: usize,
+    /// Суммарный размер созданных файлов.
+    pub bytes: u64,
+}
+
 /// Количество страниц в готовом PDF. Ошибка — это текст для пользователя.
 pub fn pdf_page_count(path: &Path) -> Result<u32, String> {
     let doc = Document::load(path)
@@ -183,6 +194,172 @@ pub fn build_pdf(
         .unwrap_or_default();
     Ok(BuildReport {
         pages: total_pages,
+        bytes,
+    })
+}
+
+/// Разбить список страниц на файлы по `pages_per_file` страниц.
+///
+/// Файлы называются `{prefix}-01.pdf`, `{prefix}-02.pdf` и лежат в `directory`.
+/// Существующие файлы не перезаписываются: имена резервируются атомарно через
+/// `create_new`, а не по отдельной проверке `exists`. Все части сначала
+/// собираются во временные файлы; только после успешной сборки каждой части
+/// имена резервируются и временные файлы переименовываются в итоговые. При
+/// сбое на любом шаге созданные этим вызовом части и временные файлы
+/// удаляются, поэтому недособранный набор не остаётся на диске.
+pub fn split_pdf(
+    pages: &[PageRef],
+    options: &BuildOptions,
+    directory: &Path,
+    prefix: &str,
+    pages_per_file: usize,
+) -> Result<SplitReport, BuildError> {
+    split_pdf_with_hooks(
+        pages,
+        options,
+        directory,
+        prefix,
+        pages_per_file,
+        || {},
+        || {},
+    )
+}
+
+/// Та же операция с двумя точками внедрения. Они нужны тестам: одна
+/// воспроизводит появление целевого файла после быстрой проверки, другая —
+/// сбой переименования после того, как часть файлов уже встала на место.
+fn split_pdf_with_hooks(
+    pages: &[PageRef],
+    options: &BuildOptions,
+    directory: &Path,
+    prefix: &str,
+    pages_per_file: usize,
+    before_reserve: impl FnOnce(),
+    before_publish: impl FnOnce(),
+) -> Result<SplitReport, BuildError> {
+    if pages.is_empty() {
+        return Err(error("Нет страниц для разбиения"));
+    }
+    if pages_per_file == 0 {
+        return Err(error("Число страниц в файле должно быть больше нуля"));
+    }
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Err(error("Укажите имя файлов"));
+    }
+    if prefix.contains('/') || prefix.contains('\\') || prefix == "." || prefix == ".." {
+        return Err(error("Имя файлов не должно содержать разделители пути"));
+    }
+    if prefix.contains('\0') {
+        return Err(error("Имя файлов содержит недопустимый символ"));
+    }
+    if !directory.is_dir() {
+        return Err(error(format!(
+            "Папка «{}» недоступна для записи",
+            directory.display()
+        )));
+    }
+
+    let part_count = pages.len().div_ceil(pages_per_file);
+    let width = part_count.to_string().len().max(2);
+    let outputs: Vec<PathBuf> = (0..part_count)
+        .map(|part| directory.join(format!("{prefix}-{:0width$}.pdf", part + 1, width = width)))
+        .collect();
+
+    // Быстрая проверка ради понятной ошибки до тяжёлой сборки. Защита от
+    // перезаписи находится ниже, в атомарном резервировании имён.
+    for output in &outputs {
+        if output.exists() {
+            return Err(error(format!(
+                "Файл «{}» уже существует — выберите другое имя или папку",
+                output.display()
+            )));
+        }
+    }
+
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(part_count);
+    for (part_index, output) in outputs.iter().enumerate() {
+        let start = part_index * pages_per_file;
+        let end = (start + pages_per_file).min(pages.len());
+        let tmp = temp_path(output)?;
+        if let Err(e) = build_pdf(&pages[start..end], options, &tmp) {
+            for temp in &temps {
+                let _ = fs::remove_file(temp);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(error(format!(
+                "Не удалось подготовить часть {} из {part_count}: {e}",
+                part_index + 1
+            )));
+        }
+        temps.push(tmp);
+    }
+
+    before_reserve();
+
+    // Атомарно занимаем итоговые имена: `create_new` не перезапишет файл,
+    // даже если он появился после проверки выше. Пустые файлы-заглушки
+    // принадлежат этому вызову и на следующем шаге заменяются частями.
+    let mut reserved: Vec<PathBuf> = Vec::with_capacity(part_count);
+    for output in &outputs {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+        {
+            Ok(_) => reserved.push(output.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                for path in &reserved {
+                    let _ = fs::remove_file(path);
+                }
+                for temp in &temps {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(error(format!(
+                    "Файл «{}» уже существует — выберите другое имя или папку",
+                    output.display()
+                )));
+            }
+            Err(e) => {
+                for path in &reserved {
+                    let _ = fs::remove_file(path);
+                }
+                for temp in &temps {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(error(format!(
+                    "Не удалось создать файл «{}»: {e}",
+                    output.display()
+                )));
+            }
+        }
+    }
+
+    before_publish();
+
+    for (index, (temp, output)) in temps.iter().zip(outputs.iter()).enumerate() {
+        if let Err(e) = fs::rename(temp, output) {
+            for temp in &temps[index..] {
+                let _ = fs::remove_file(temp);
+            }
+            for path in &reserved {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error(format!(
+                "Не удалось сохранить часть {} из {part_count}: {e}",
+                index + 1
+            )));
+        }
+    }
+
+    let bytes = outputs
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum();
+    Ok(SplitReport {
+        files: outputs,
+        pages: pages.len(),
         bytes,
     })
 }
@@ -1130,6 +1307,180 @@ mod tests {
         let page_id = *doc.get_pages().values().next().unwrap();
         let page = doc.get_dictionary(page_id).unwrap();
         assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 270);
+    }
+
+    #[test]
+    fn split_writes_numbered_parts_and_reports_totals() {
+        let dir = unique_dir("split");
+        let mut pages = Vec::new();
+        for index in 0..5 {
+            let path = dir.join(format!("page-{index}.png"));
+            RgbImage::from_pixel(40, 40, Rgb([index * 40, 80, 160]))
+                .save(&path)
+                .unwrap();
+            pages.push(PageRef::image(path));
+        }
+        let options = BuildOptions {
+            compress_images: false,
+            ..Default::default()
+        };
+
+        let report = split_pdf(&pages, &options, &dir, "часть", 3).unwrap();
+        assert_eq!(report.pages, 5);
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(
+            report.files,
+            vec![dir.join("часть-01.pdf"), dir.join("часть-02.pdf")]
+        );
+        assert_eq!(pdf_page_count(&report.files[0]).unwrap(), 3);
+        assert_eq!(pdf_page_count(&report.files[1]).unwrap(), 2);
+        assert!(report.bytes > 0);
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+
+        // Существующие части не перезаписываются.
+        let error = split_pdf(&pages, &options, &dir, "часть", 3).unwrap_err();
+        assert!(error.0.contains("уже существует"), "{error}");
+        assert_eq!(pdf_page_count(&report.files[0]).unwrap(), 3);
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn split_failure_removes_partial_parts_and_temps() {
+        let dir = unique_dir("split-fail");
+        let first = dir.join("first.png");
+        let second = dir.join("second.png");
+        RgbImage::from_pixel(40, 40, Rgb([255, 0, 0]))
+            .save(&first)
+            .unwrap();
+        RgbImage::from_pixel(40, 40, Rgb([0, 255, 0]))
+            .save(&second)
+            .unwrap();
+        let pages = vec![
+            PageRef::image(&first),
+            PageRef::image(&second),
+            PageRef::image(dir.join("missing.png")),
+        ];
+
+        // Первая часть (две картинки) собирается, вторая падает на
+        // отсутствующем файле — на диске не должно остаться ни одной части.
+        let error = split_pdf(&pages, &BuildOptions::default(), &dir, "часть", 2).unwrap_err();
+        assert!(error.0.contains("часть 2"), "{error}");
+        assert!(!dir.join("часть-01.pdf").exists());
+        assert!(!dir.join("часть-02.pdf").exists());
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn split_race_rolls_back_and_keeps_existing_target() {
+        let dir = unique_dir("split-race");
+        let mut pages = Vec::new();
+        for index in 0..4 {
+            let path = dir.join(format!("page-{index}.png"));
+            RgbImage::from_pixel(40, 40, Rgb([20, 40, 60]))
+                .save(&path)
+                .unwrap();
+            pages.push(PageRef::image(path));
+        }
+        let target = dir.join("часть-02.pdf");
+        let race_target = target.clone();
+
+        // Имитируем гонку: вторая часть появляется уже после быстрой
+        // проверки и сборки, но до атомарного резервирования имён.
+        let error = split_pdf_with_hooks(
+            &pages,
+            &BuildOptions::default(),
+            &dir,
+            "часть",
+            2,
+            move || {
+                fs::write(&race_target, b"RACE").unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(error.0.contains("уже существует"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"RACE");
+        // Заглушка первой части убрана, временные файлы — тоже.
+        assert!(!dir.join("часть-01.pdf").exists());
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn split_rename_failure_after_first_part_rolls_back_everything() {
+        let dir = unique_dir("split-rename-fail");
+        let mut pages = Vec::new();
+        for index in 0..4 {
+            let path = dir.join(format!("page-{index}.png"));
+            RgbImage::from_pixel(40, 40, Rgb([60, 80, 100]))
+                .save(&path)
+                .unwrap();
+            pages.push(PageRef::image(path));
+        }
+        let second_output = dir.join("часть-02.pdf");
+        let second_temp = temp_path(&second_output).unwrap();
+
+        // После резервирования имён удаляем временный файл второй части:
+        // первая часть успеет переименоваться, вторая упадёт с ошибкой.
+        let error = split_pdf_with_hooks(
+            &pages,
+            &BuildOptions::default(),
+            &dir,
+            "часть",
+            2,
+            || {},
+            move || {
+                fs::remove_file(&second_temp).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("часть 2"), "{error}");
+        assert!(!dir.join("часть-01.pdf").exists());
+        assert!(!second_output.exists());
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn split_validates_arguments() {
+        let dir = unique_dir("split-args");
+        let page = PageRef::image(dir.join("page.png"));
+
+        let error = split_pdf(&[], &BuildOptions::default(), &dir, "часть", 1).unwrap_err();
+        assert!(error.0.contains("Нет страниц"), "{error}");
+
+        let error = split_pdf(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &dir,
+            "часть",
+            0,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("больше нуля"), "{error}");
+
+        let error = split_pdf(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &dir,
+            "  ",
+            1,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("Укажите имя"), "{error}");
+
+        let error = split_pdf(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &dir,
+            "a/b",
+            1,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("разделители пути"), "{error}");
+
+        let missing = PageRef::image(dir.join("missing.png"));
+        let error = split_pdf(&[missing], &BuildOptions::default(), &dir, "часть", 1).unwrap_err();
+        assert!(error.0.contains("часть 1"), "{error}");
+        assert!(!dir.join("часть-01.pdf").exists());
     }
 
     fn dir_has_temp(dir: &Path) -> bool {

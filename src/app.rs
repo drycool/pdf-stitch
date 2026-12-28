@@ -1,6 +1,6 @@
 //! Окно приложения: список страниц слева, превью по центру, действия сверху.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,6 +22,9 @@ const THUMB_HEIGHT: f32 = 112.0;
 const THUMB_CACHE_LIMIT: usize = 400;
 const MIN_PREVIEW_SCALE: f32 = 0.05;
 const MAX_PREVIEW_SCALE: f32 = 8.0;
+/// Сколько шагов отмены держать в памяти. Снимок — это список страниц и
+/// выделение; для тысяч страниц сто снимков всё ещё стоят разумных денег.
+const UNDO_LIMIT: usize = 100;
 
 /// Как вписано превью. `Manual` означает, что масштаб задан кнопками или
 /// колесом, и не пересчитывается при изменении размера окна.
@@ -42,6 +45,129 @@ struct ViewState {
     pan: egui::Vec2,
     /// После включения «по ширине» показать начало страницы, а не середину.
     align_top: bool,
+}
+
+/// Как клик по строке меняет выделение.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectMode {
+    /// Оставить только эту страницу.
+    Replace,
+    /// Добавить/убрать страницу, остальные не трогать (Ctrl/⌘).
+    Toggle,
+    /// Выделить диапазон от якоря до этой страницы (Shift).
+    Range,
+}
+
+/// Набор выделенных страниц. `active` — страница, которую показывают в
+/// превью; `anchor` — откуда начинается диапазон Shift-клика. Индексы всегда
+/// относятся к текущему списку; после удаления и перестановки их обновляют.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    indices: BTreeSet<usize>,
+    active: Option<usize>,
+    anchor: Option<usize>,
+}
+
+impl Selection {
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.indices.contains(&index)
+    }
+
+    fn active(&self) -> Option<usize> {
+        self.active
+    }
+
+    fn sorted(&self) -> Vec<usize> {
+        self.indices.iter().copied().collect()
+    }
+
+    fn clear(&mut self) {
+        self.indices.clear();
+        self.active = None;
+        self.anchor = None;
+    }
+
+    fn select_only(&mut self, index: usize) {
+        self.indices.clear();
+        self.indices.insert(index);
+        self.active = Some(index);
+        self.anchor = Some(index);
+    }
+
+    fn select_range(&mut self, index: usize, page_count: usize) {
+        if page_count == 0 {
+            self.clear();
+            return;
+        }
+        let index = index.min(page_count - 1);
+        let anchor = self.anchor.unwrap_or(index).min(page_count - 1);
+        let (start, end) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        self.indices = (start..=end).collect();
+        self.active = Some(index);
+        self.anchor = Some(anchor);
+    }
+
+    fn toggle(&mut self, index: usize, page_count: usize) {
+        if index >= page_count {
+            return;
+        }
+        if self.indices.remove(&index) {
+            if self.active == Some(index) {
+                self.active = self.indices.first().copied();
+            }
+        } else {
+            self.indices.insert(index);
+            self.active = Some(index);
+        }
+        self.anchor = Some(index);
+    }
+
+    fn select_all(&mut self, page_count: usize) {
+        if page_count == 0 {
+            self.clear();
+            return;
+        }
+        self.indices = (0..page_count).collect();
+        let active = self.active.filter(|&index| index < page_count).unwrap_or(0);
+        self.active = Some(active);
+        self.anchor = Some(active);
+    }
+}
+
+/// Состояние для отмены/повтора действия. Выделение входит в снимок: после
+/// отмены удаления удобно снова видеть удалённые страницы выделенными.
+#[derive(Clone)]
+struct Snapshot {
+    pages: Vec<PageRef>,
+    selection: Selection,
+}
+
+/// Открытый диалог разбиения списка на файлы.
+struct SplitDialog {
+    pages_per_file: usize,
+    prefix: String,
+    message: Option<String>,
+    /// Первый кадр модального окна: клик, которым его открыли, ещё «висит»
+    /// в этом кадре и не должен считаться кликом по затемнению.
+    just_opened: bool,
+}
+
+enum SplitAttempt {
+    Done,
+    Cancelled,
+    Failed(String),
 }
 
 impl Default for ViewState {
@@ -130,10 +256,13 @@ impl ThumbCache {
 
 pub struct App {
     pages: Vec<PageRef>,
-    selected: Option<usize>,
+    selection: Selection,
     preview: Preview,
     thumbs: ThumbCache,
     crop_editor: Option<CropEditor>,
+    split_dialog: Option<SplitDialog>,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
     status: String,
     image_dpi: f32,
     compress_images: bool,
@@ -150,10 +279,16 @@ enum Action {
     Remove,
     Clear,
     Save,
-    Select(usize),
-    Reorder { from: usize, insertion: usize },
+    SaveSelected,
+    StartSplit,
     StartCrop,
     ResetCrop,
+    Undo,
+    Redo,
+    Select { index: usize, mode: SelectMode },
+    SelectAll,
+    SelectNone,
+    Reorder { from: usize, insertion: usize },
 }
 
 impl App {
@@ -161,10 +296,13 @@ impl App {
         install_fonts(&cc.egui_ctx);
         let mut app = Self {
             pages: Vec::new(),
-            selected: None,
+            selection: Selection::default(),
             preview: Preview::default(),
             thumbs: ThumbCache::default(),
             crop_editor: None,
+            split_dialog: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             status: "Перетащите в окно фотографии, сканы или PDF — либо добавьте их кнопками."
                 .to_owned(),
             image_dpi: 150.0,
@@ -172,11 +310,16 @@ impl App {
         };
         if !initial_paths.is_empty() {
             app.add_paths(initial_paths);
+            // Файлы из командной строки — исходное состояние, а не действие,
+            // которое нужно отменять.
+            app.undo_stack.clear();
+            app.redo_stack.clear();
         }
         app
     }
 
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let before = self.snapshot();
         let mut added = 0usize;
         let mut duplicates = 0usize;
         let mut unsupported = 0usize;
@@ -233,9 +376,10 @@ impl App {
         }
         self.status = parts.join(" · ");
 
-        if added > 0 && self.selected.is_none() && !self.pages.is_empty() {
-            self.selected = Some(0);
+        if added > 0 && self.selection.active().is_none() && !self.pages.is_empty() {
+            self.selection.select_only(0);
         }
+        self.record(before);
     }
 
     fn add_file(
@@ -304,77 +448,411 @@ impl App {
                     self.add_paths([dir]);
                 }
             }
-            Action::Rotate => {
-                if let Some(index) = self.selected
-                    && let Some(page) = self.pages.get_mut(index)
-                {
-                    page.rotate_cw();
-                    self.status = format!(
-                        "Страница {} повёрнута на 90° (теперь {}°)",
-                        index + 1,
-                        page.rotation
-                    );
-                }
+            Action::Rotate => self.rotate_selected(),
+            Action::MoveUp => self.nudge_selection(true),
+            Action::MoveDown => self.nudge_selection(false),
+            Action::Remove => self.remove_selected(),
+            Action::Clear => self.clear_pages(),
+            Action::Save => self.save(false),
+            Action::SaveSelected => self.save(true),
+            Action::StartSplit => self.open_split_dialog(),
+            Action::Select { index, mode } => self.select(index, mode),
+            Action::SelectAll => {
+                let count = self.pages.len();
+                self.selection.select_all(count);
             }
-            Action::MoveUp => {
-                if let Some(index) = self.selected
-                    && index > 0
-                {
-                    self.pages.swap(index, index - 1);
-                    self.selected = Some(index - 1);
-                    self.status = format!("Страница {index} поднята выше");
-                }
-            }
-            Action::MoveDown => {
-                if let Some(index) = self.selected
-                    && index + 1 < self.pages.len()
-                {
-                    self.pages.swap(index, index + 1);
-                    self.selected = Some(index + 1);
-                    self.status = format!("Страница {} опущена ниже", index + 1);
-                }
-            }
-            Action::Remove => {
-                if let Some(index) = self.selected
-                    && index < self.pages.len()
-                {
-                    self.pages.remove(index);
-                    self.selected = if self.pages.is_empty() {
-                        None
-                    } else {
-                        Some(index.min(self.pages.len() - 1))
-                    };
-                    self.status = format!("Удалена страница {}", index + 1);
-                }
-            }
-            Action::Clear => {
-                self.pages.clear();
-                self.selected = None;
-                self.status = "Список очищен".to_owned();
-            }
-            Action::Save => self.save_as(),
-            Action::Select(index) => {
-                if index < self.pages.len() {
-                    self.selected = Some(index);
-                }
-            }
+            Action::SelectNone => self.selection.clear(),
             Action::Reorder { from, insertion } => self.reorder(from, insertion),
-            Action::StartCrop => {
-                self.open_crop_editor(ctx);
+            Action::StartCrop => self.open_crop_editor(ctx),
+            Action::ResetCrop => self.reset_selected_crop(),
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+        }
+    }
+
+    fn build_options(&self) -> BuildOptions {
+        BuildOptions {
+            image_dpi: self.image_dpi,
+            jpeg_quality: 88,
+            compress_images: self.compress_images,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            pages: self.pages.clone(),
+            selection: self.selection.clone(),
+        }
+    }
+
+    /// Запомнить состояние до изменения, если список страниц действительно
+    /// изменился. Чистое выделение в историю не попадает: иначе отмена
+    /// возвращала бы выбор, а не результат действия.
+    fn record(&mut self, before: Snapshot) {
+        if before.pages == self.pages {
+            return;
+        }
+        self.undo_stack.push(before);
+        if self.undo_stack.len() > UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.pages = snapshot.pages;
+        self.selection = snapshot.selection;
+    }
+
+    fn undo(&mut self) {
+        let Some(previous) = self.undo_stack.pop() else {
+            return;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        if self.redo_stack.len() > UNDO_LIMIT {
+            self.redo_stack.remove(0);
+        }
+        self.restore(previous);
+        self.status = "Последнее действие отменено".to_owned();
+    }
+
+    fn redo(&mut self) {
+        let Some(next) = self.redo_stack.pop() else {
+            return;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        if self.undo_stack.len() > UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.restore(next);
+        self.status = "Действие повторено".to_owned();
+    }
+
+    fn select(&mut self, index: usize, mode: SelectMode) {
+        let page_count = self.pages.len();
+        if index >= page_count {
+            return;
+        }
+        match mode {
+            SelectMode::Replace => self.selection.select_only(index),
+            SelectMode::Toggle => self.selection.toggle(index, page_count),
+            SelectMode::Range => self.selection.select_range(index, page_count),
+        }
+    }
+
+    fn rotate_selected(&mut self) {
+        let indices: Vec<usize> = self
+            .selection
+            .sorted()
+            .into_iter()
+            .filter(|&index| index < self.pages.len())
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let before = self.snapshot();
+        let mut rotation = 0u16;
+        for &index in &indices {
+            if let Some(page) = self.pages.get_mut(index) {
+                page.rotate_cw();
+                rotation = page.rotation;
             }
-            Action::ResetCrop => {
-                if let Some(index) = self.selected
-                    && let Some(page) = self.pages.get_mut(index)
-                    && page.crop.take().is_some()
-                {
-                    self.status = format!("Кадрирование страницы {} сброшено", index + 1);
-                }
+        }
+        self.status = if indices.len() == 1 {
+            format!(
+                "Страница {} повёрнута на 90° (теперь {}°)",
+                indices[0] + 1,
+                rotation
+            )
+        } else {
+            format!("Повёрнуто на 90° выбранных страниц: {}", indices.len())
+        };
+        self.record(before);
+    }
+
+    fn remove_selected(&mut self) {
+        let indices: Vec<usize> = self
+            .selection
+            .sorted()
+            .into_iter()
+            .filter(|&index| index < self.pages.len())
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let before = self.snapshot();
+        let first = indices[0];
+        for &index in indices.iter().rev() {
+            self.pages.remove(index);
+        }
+        if self.pages.is_empty() {
+            self.selection.clear();
+        } else {
+            self.selection.select_only(first.min(self.pages.len() - 1));
+        }
+        self.status = if indices.len() == 1 {
+            format!("Удалена страница {}", first + 1)
+        } else {
+            format!("Удалено страниц: {}", indices.len())
+        };
+        self.record(before);
+    }
+
+    fn clear_pages(&mut self) {
+        if self.pages.is_empty() {
+            self.status = "Список уже пуст".to_owned();
+            return;
+        }
+        let before = self.snapshot();
+        self.pages.clear();
+        self.selection.clear();
+        self.status = "Список очищен".to_owned();
+        self.record(before);
+    }
+
+    /// Задать кадр одной странице и записать изменение в историю.
+    fn set_crop(&mut self, index: usize, crop: Option<CropRect>) {
+        let before = self.snapshot();
+        if let Some(page) = self.pages.get_mut(index) {
+            page.crop = crop;
+        }
+        self.record(before);
+    }
+
+    fn reset_selected_crop(&mut self) {
+        let indices = self.selection.sorted();
+        if indices.is_empty() {
+            return;
+        }
+        let before = self.snapshot();
+        let mut changed = Vec::new();
+        for &index in &indices {
+            if let Some(page) = self.pages.get_mut(index)
+                && page.crop.take().is_some()
+            {
+                changed.push(index);
+            }
+        }
+        if changed.is_empty() {
+            self.status = "У выбранных страниц нет кадра".to_owned();
+            return;
+        }
+        self.status = if changed.len() == 1 {
+            format!("Кадрирование страницы {} сброшено", changed[0] + 1)
+        } else {
+            format!("Сброшено кадрирование страниц: {}", changed.len())
+        };
+        self.record(before);
+    }
+
+    /// Сдвинуть выбранные страницы на одну позицию вверх или вниз.
+    fn nudge_selection(&mut self, up: bool) {
+        let indices = self.selection.sorted();
+        if indices.is_empty() {
+            return;
+        }
+        let insertion = if up {
+            if indices[0] == 0 {
+                self.status = "Выбранные страницы уже в начале списка".to_owned();
+                return;
+            }
+            indices[0] - 1
+        } else {
+            let last = *indices.last().expect("список не пуст");
+            if last + 1 >= self.pages.len() {
+                self.status = "Выбранные страницы уже в конце списка".to_owned();
+                return;
+            }
+            last + 2
+        };
+        let before = self.snapshot();
+        let Some(target) = self.move_pages(&indices, insertion) else {
+            return;
+        };
+        self.status = if indices.len() == 1 {
+            format!(
+                "Страница {} теперь на позиции {}",
+                indices[0] + 1,
+                target + 1
+            )
+        } else {
+            format!(
+                "Перемещено страниц: {} (с позиции {})",
+                indices.len(),
+                target + 1
+            )
+        };
+        self.record(before);
+    }
+
+    /// Переместить указанные страницы (отсортированные индексы) в точку
+    /// вставки `insertion` исходного списка. Возвращает новую позицию первой
+    /// перемещённой страницы или `None`, если порядок не изменился.
+    fn move_pages(&mut self, indices: &[usize], insertion: usize) -> Option<usize> {
+        if indices.is_empty() {
+            return None;
+        }
+        let len = self.pages.len();
+        if indices.iter().any(|&index| index >= len) {
+            return None;
+        }
+        let insertion = insertion.min(len);
+        let first = indices[0];
+        let last = *indices.last().expect("список индексов не пуст");
+        // Точка вставки внутри самой группы (или сразу после неё) ничего не
+        // меняет: группа уже занимает это место.
+        if insertion >= first && insertion <= last + 1 {
+            return None;
+        }
+        let before = indices.iter().filter(|&&index| index < insertion).count();
+        let target = (insertion - before).min(len - indices.len());
+        let old_active = self.selection.active();
+        let active_rank = old_active
+            .and_then(|active| indices.iter().position(|&index| index == active))
+            .unwrap_or(0);
+
+        let mut moving = Vec::with_capacity(indices.len());
+        for &index in indices.iter().rev() {
+            moving.push(self.pages.remove(index));
+        }
+        moving.reverse();
+        for (offset, page) in moving.into_iter().enumerate() {
+            self.pages.insert(target + offset, page);
+        }
+        self.selection.indices = (target..target + indices.len()).collect();
+        self.selection.active = Some(target + active_rank);
+        self.selection.anchor = self.selection.active;
+        Some(target)
+    }
+
+    fn reorder(&mut self, from: usize, insertion: usize) {
+        if from >= self.pages.len() {
+            return;
+        }
+        let before = self.snapshot();
+        // Если тянут за строку из уже выделенной группы, едет вся группа.
+        // Иначе перемещается только эта строка, а выделение сводится к ней.
+        let indices: Vec<usize> = if self.selection.contains(from) && self.selection.len() > 1 {
+            self.selection.sorted()
+        } else {
+            vec![from]
+        };
+        let Some(target) = self.move_pages(&indices, insertion) else {
+            return;
+        };
+        self.status = if indices.len() == 1 {
+            format!(
+                "Страница {} перемещена на позицию {}",
+                indices[0] + 1,
+                target + 1
+            )
+        } else {
+            format!(
+                "Перемещено страниц: {} (начиная с позиции {})",
+                indices.len(),
+                target + 1
+            )
+        };
+        self.record(before);
+    }
+
+    fn save(&mut self, only_selected: bool) {
+        let pages: Vec<PageRef> = if only_selected {
+            self.selection
+                .sorted()
+                .into_iter()
+                .filter_map(|index| self.pages.get(index).cloned())
+                .collect()
+        } else {
+            self.pages.clone()
+        };
+        if pages.is_empty() {
+            self.status = if only_selected {
+                "Нечего сохранять: страницы не выбраны".to_owned()
+            } else {
+                "Нечего сохранять: список страниц пуст".to_owned()
+            };
+            return;
+        }
+        let default_name = if only_selected {
+            "выбранные.pdf"
+        } else {
+            "собранный.pdf"
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+
+        let options = self.build_options();
+        match build::build_pdf(&pages, &options, &path) {
+            Ok(report) => {
+                self.status = format!(
+                    "Готово: {} · страниц: {} · {:.1} МБ",
+                    path.display(),
+                    report.pages,
+                    report.bytes as f64 / 1_048_576.0
+                );
+            }
+            Err(error) => {
+                self.status = format!("Ошибка сохранения: {error}");
+            }
+        }
+    }
+
+    fn open_split_dialog(&mut self) {
+        let count = self.pages.len();
+        if count == 0 {
+            self.status = "Нечего разбивать: список страниц пуст".to_owned();
+            return;
+        }
+        let pages_per_file = if count <= 10 { 1 } else { 10 };
+        self.split_dialog = Some(SplitDialog {
+            pages_per_file,
+            prefix: "часть".to_owned(),
+            message: None,
+            just_opened: true,
+        });
+    }
+
+    fn perform_split(&mut self, pages_per_file: usize, prefix: &str) -> SplitAttempt {
+        let Some(directory) = rfd::FileDialog::new()
+            .set_title("Куда сохранить части")
+            .pick_folder()
+        else {
+            return SplitAttempt::Cancelled;
+        };
+        let options = self.build_options();
+        match build::split_pdf(&self.pages, &options, &directory, prefix, pages_per_file) {
+            Ok(report) => {
+                self.status = format!(
+                    "Готово: {} файлов · страниц: {} · {:.1} МБ · {}",
+                    report.files.len(),
+                    report.pages,
+                    report.bytes as f64 / 1_048_576.0,
+                    directory.display()
+                );
+                SplitAttempt::Done
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.status = format!("Ошибка разбиения: {message}");
+                SplitAttempt::Failed(message)
             }
         }
     }
 
     fn open_crop_editor(&mut self, ctx: &egui::Context) {
-        let Some(index) = self.selected else {
+        if self.selection.len() != 1 {
+            self.status = "Кадрировать можно одну выбранную страницу".to_owned();
+            return;
+        }
+        let Some(index) = self.selection.active() else {
             return;
         };
         let Some(page) = self.pages.get(index).cloned() else {
@@ -407,18 +885,6 @@ impl App {
                 self.status = format!("Не удалось открыть изображение для кадрирования: {error}");
             }
         }
-    }
-
-    /// Переставить страницу: `insertion` — позиция в списке до изъятия
-    /// страницы (0 — в начало, `pages.len()` — в конец).
-    fn reorder(&mut self, from: usize, insertion: usize) {
-        let Some(target) = reorder_target(from, insertion, self.pages.len()) else {
-            return;
-        };
-        let page = self.pages.remove(from);
-        self.pages.insert(target, page);
-        self.selected = Some(target);
-        self.status = format!("Страница {} перемещена на позицию {}", from + 1, target + 1);
     }
 
     fn show_crop_editor(&mut self, ctx: &egui::Context) {
@@ -594,17 +1060,13 @@ impl App {
         let close_on_backdrop = !just_opened;
         just_opened = false;
         if apply {
-            let mut status = None;
-            if let Some(page) = self.pages.get_mut(index) {
-                page.crop = if rect.is_full() { None } else { Some(rect) };
-                status = Some(if rect.is_full() {
+            if self.pages.get(index).is_some() {
+                self.set_crop(index, if rect.is_full() { None } else { Some(rect) });
+                self.status = if rect.is_full() {
                     format!("Кадрирование страницы {} сброшено", index + 1)
                 } else {
                     format!("Страница {} кадрирована", index + 1)
-                });
-            }
-            if let Some(status) = status {
-                self.status = status;
+                };
             }
             self.crop_editor = None;
         } else if cancel || (close_on_backdrop && modal.should_close()) {
@@ -621,42 +1083,94 @@ impl App {
         }
     }
 
-    fn save_as(&mut self) {
-        if self.pages.is_empty() {
-            self.status = "Нечего сохранять: список страниц пуст".to_owned();
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .set_file_name("собранный.pdf")
-            .save_file()
-        else {
+    fn show_split_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.split_dialog.take() else {
             return;
         };
-
-        let options = BuildOptions {
-            image_dpi: self.image_dpi,
-            jpeg_quality: 88,
-            compress_images: self.compress_images,
-        };
-        match build::build_pdf(&self.pages, &options, &path) {
-            Ok(report) => {
-                self.status = format!(
-                    "Готово: {} · страниц: {} · {:.1} МБ",
-                    path.display(),
-                    report.pages,
-                    report.bytes as f64 / 1_048_576.0
+        let SplitDialog {
+            mut pages_per_file,
+            mut prefix,
+            mut message,
+            mut just_opened,
+        } = dialog;
+        let total = self.pages.len();
+        let page_max = total.max(1);
+        let mut confirm = false;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("split-modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Разбить на файлы");
+            ui.label(format!(
+                "В списке {total} страниц. Каждая часть сохраняется отдельным PDF; \
+                 существующие файлы не перезаписываются."
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Страниц в одном файле:");
+                ui.add(
+                    egui::DragValue::new(&mut pages_per_file)
+                        .range(1..=page_max)
+                        .speed(1.0),
                 );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Имя файлов:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut prefix)
+                        .desired_width(200.0)
+                        .hint_text("часть"),
+                );
+            });
+            let parts = total.div_ceil(pages_per_file.max(1));
+            let width = parts.to_string().len().max(2);
+            let first_name = format!("{prefix}-{:0width$}.pdf", 1, width = width);
+            let last_name = format!("{prefix}-{:0width$}.pdf", parts, width = width);
+            ui.label(format!(
+                "Получится файлов: {parts} — от «{first_name}» до «{last_name}»."
+            ));
+            if let Some(message) = &message {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), message);
             }
-            Err(error) => {
-                self.status = format!("Ошибка сохранения: {error}");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Выбрать папку и разбить…").clicked() {
+                    confirm = true;
+                }
+                if ui.button("Отмена").clicked() {
+                    close = true;
+                }
+            });
+        });
+        let close_on_backdrop = !just_opened;
+        just_opened = false;
+        if confirm {
+            match self.perform_split(pages_per_file, prefix.trim()) {
+                SplitAttempt::Done => {
+                    self.split_dialog = None;
+                    return;
+                }
+                SplitAttempt::Cancelled => {}
+                SplitAttempt::Failed(error) => {
+                    message = Some(error);
+                }
             }
+        } else if close || (close_on_backdrop && modal.should_close()) {
+            self.split_dialog = None;
+            return;
         }
+        self.split_dialog = Some(SplitDialog {
+            pages_per_file,
+            prefix,
+            message,
+            just_opened,
+        });
     }
 
     fn refresh_preview(&mut self, ctx: &egui::Context) {
         let key = self
-            .selected
+            .selection
+            .active()
             .and_then(|index| self.pages.get(index))
             .cloned();
         if key == self.preview.key {
@@ -776,13 +1290,13 @@ fn drop_target(
 
 /// Подпись под курсором во время перетаскивания. Сама строка остаётся на
 /// месте: так видно, откуда её берут, а линия вставки — куда положат.
-fn paint_drag_ghost(ctx: &egui::Context, pointer: egui::Pos2, index: usize) {
+fn paint_drag_ghost(ctx: &egui::Context, pointer: egui::Pos2, label: &str) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         egui::Id::unique("page-drag-ghost"),
     ));
     let galley = painter.layout_no_wrap(
-        format!("Страница {}", index + 1),
+        label.to_owned(),
         egui::FontId::proportional(14.0),
         egui::Color32::WHITE,
     );
@@ -832,6 +1346,45 @@ impl eframe::App for App {
         self.handle_dropped_files(&ctx);
         let mut action = Action::None;
 
+        // Горячие клавиши не должны перехватывать ввод в полях и работу
+        // модальных окон. Сначала проверяем более специфичное сочетание.
+        if self.crop_editor.is_none()
+            && self.split_dialog.is_none()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            let (redo, undo, select_all) = ctx.input_mut(|input| {
+                let redo = input.consume_key(
+                    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+                    egui::Key::Z,
+                ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                let undo = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                let select_all = input.consume_key(egui::Modifiers::COMMAND, egui::Key::A);
+                (redo, undo, select_all)
+            });
+            if redo {
+                action = Action::Redo;
+            } else if undo {
+                action = Action::Undo;
+            } else if select_all {
+                action = Action::SelectAll;
+            }
+        }
+
+        let has_pages = !self.pages.is_empty();
+        let has_selection = !self.selection.is_empty();
+        let single_selection = self.selection.len() == 1;
+        let selected_page = self
+            .selection
+            .active()
+            .and_then(|index| self.pages.get(index));
+        let can_crop = single_selection
+            && selected_page.is_some_and(|page| matches!(page.source(), PageSource::Image(_)));
+        let has_crop = self.selection.sorted().into_iter().any(|index| {
+            self.pages
+                .get(index)
+                .is_some_and(|page| page.crop.is_some())
+        });
+
         egui::Panel::top("toolbar").show(root_ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -845,15 +1398,56 @@ impl eframe::App for App {
                     action = Action::AddFolder;
                 }
                 ui.separator();
-                if ui.button("Повернуть 90°").clicked() {
+                if ui
+                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Отменить"))
+                    .on_hover_text("Отменить последнее изменение (Ctrl+Z)")
+                    .clicked()
+                {
+                    action = Action::Undo;
+                }
+                if ui
+                    .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Вернуть"))
+                    .on_hover_text("Повторить отменённое изменение (Ctrl+Shift+Z или Ctrl+Y)")
+                    .clicked()
+                {
+                    action = Action::Redo;
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_pages, egui::Button::new("Выделить все"))
+                    .on_hover_text("Выделить все страницы (Ctrl+A)")
+                    .clicked()
+                {
+                    action = Action::SelectAll;
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Снять"))
+                    .on_hover_text("Снять выделение")
+                    .clicked()
+                {
+                    action = Action::SelectNone;
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_pages, egui::Button::new("Очистить"))
+                    .clicked()
+                {
+                    action = Action::Clear;
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Повернуть 90°"))
+                    .clicked()
+                {
                     action = Action::Rotate;
                 }
-                let selected_page = self.selected.and_then(|index| self.pages.get(index));
-                let can_crop =
-                    selected_page.is_some_and(|page| matches!(page.source(), PageSource::Image(_)));
-                let has_crop = selected_page.is_some_and(|page| page.crop.is_some());
                 if ui
                     .add_enabled(can_crop, egui::Button::new("Кадрировать…"))
+                    .on_disabled_hover_text(
+                        "Кадрирование доступно для одной выбранной страницы-изображения",
+                    )
                     .clicked()
                 {
                     action = Action::StartCrop;
@@ -864,28 +1458,28 @@ impl eframe::App for App {
                 {
                     action = Action::ResetCrop;
                 }
-                if ui.button("Выше").clicked() {
-                    action = Action::MoveUp;
-                }
-                if ui.button("Ниже").clicked() {
-                    action = Action::MoveDown;
-                }
-                if ui.button("Удалить").clicked() {
-                    action = Action::Remove;
-                }
-                ui.separator();
-                if ui.button("Очистить").clicked() {
-                    action = Action::Clear;
-                }
                 if ui
-                    .add_enabled(!self.pages.is_empty(), egui::Button::new("Сохранить PDF…"))
+                    .add_enabled(has_selection, egui::Button::new("Выше"))
                     .clicked()
                 {
-                    action = Action::Save;
+                    action = Action::MoveUp;
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Ниже"))
+                    .clicked()
+                {
+                    action = Action::MoveDown;
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Удалить"))
+                    .clicked()
+                {
+                    action = Action::Remove;
                 }
             });
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("DPI картинок:");
                 ui.add(
                     egui::DragValue::new(&mut self.image_dpi)
@@ -902,6 +1496,25 @@ impl eframe::App for App {
                         "Для сканов это сильно уменьшает файл. Снимите флажок, \
                          если нужна потеря без потерь (файл будет больше).",
                     );
+                ui.separator();
+                if ui
+                    .add_enabled(has_pages, egui::Button::new("Сохранить PDF…"))
+                    .clicked()
+                {
+                    action = Action::Save;
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Сохранить выбранные…"))
+                    .clicked()
+                {
+                    action = Action::SaveSelected;
+                }
+                if ui
+                    .add_enabled(has_pages, egui::Button::new("Разбить…"))
+                    .clicked()
+                {
+                    action = Action::StartSplit;
+                }
             });
             ui.add_space(4.0);
         });
@@ -918,7 +1531,22 @@ impl eframe::App for App {
             .min_size(220.0)
             .show(root_ui, |ui| {
                 ui.add_space(6.0);
-                ui.heading(format!("Страницы ({})", self.pages.len()));
+                let selected_count = self.selection.len();
+                let heading = if selected_count > 1 {
+                    format!("Страницы ({}) · выбрано {selected_count}", self.pages.len())
+                } else {
+                    format!("Страницы ({})", self.pages.len())
+                };
+                ui.heading(heading);
+                if self.pages.len() > 1 {
+                    ui.label(
+                        egui::RichText::new(
+                            "Ctrl/⌘+клик — несколько страниц, Shift+клик — диапазон",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
                 ui.separator();
                 if self.pages.is_empty() {
                     ui.colored_label(
@@ -933,7 +1561,7 @@ impl eframe::App for App {
                     .show_rows(ui, ROW_HEIGHT, self.pages.len(), |ui, row_range| {
                         for index in row_range {
                             let page = self.pages[index].clone();
-                            let selected = self.selected == Some(index);
+                            let selected = self.selection.contains(index);
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), ROW_HEIGHT),
                                 egui::Sense::hover(),
@@ -946,8 +1574,39 @@ impl eframe::App for App {
                                 )
                                 .on_hover_text(source_tooltip(&page));
                             response.dnd_set_drag_payload(index);
-                            if response.clicked() || response.drag_started() {
-                                row_action = Action::Select(index);
+                            if response.clicked() {
+                                // Берём модификаторы из события отпускания
+                                // кнопки: к концу кадра Ctrl/Shift уже могут
+                                // быть отпущены, и input.modifiers их не сохранит.
+                                let modifiers = ui.input(|input| {
+                                    input
+                                        .events
+                                        .iter()
+                                        .rev()
+                                        .find_map(|event| match event {
+                                            egui::Event::PointerButton {
+                                                button: egui::PointerButton::Primary,
+                                                pressed: false,
+                                                modifiers,
+                                                ..
+                                            } => Some(*modifiers),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(input.modifiers)
+                                });
+                                let mode = if modifiers.shift {
+                                    SelectMode::Range
+                                } else if modifiers.command {
+                                    SelectMode::Toggle
+                                } else {
+                                    SelectMode::Replace
+                                };
+                                row_action = Action::Select { index, mode };
+                            } else if response.drag_started() && !selected {
+                                row_action = Action::Select {
+                                    index,
+                                    mode: SelectMode::Replace,
+                                };
                             }
 
                             let fill = if selected {
@@ -989,7 +1648,12 @@ impl eframe::App for App {
                             };
                         }
                     }
-                    paint_drag_ghost(&ctx, pointer, *payload);
+                    let label = if self.selection.len() > 1 && self.selection.contains(*payload) {
+                        format!("Страниц: {}", self.selection.len())
+                    } else {
+                        format!("Страница {}", *payload + 1)
+                    };
+                    paint_drag_ghost(&ctx, pointer, &label);
                 }
                 if let Some(y) = marker {
                     let painter = ui.painter().with_clip_rect(scroll_output.inner_rect);
@@ -1035,7 +1699,7 @@ impl eframe::App for App {
                 return;
             }
 
-            let Some(index) = self.selected else {
+            let Some(index) = self.selection.active() else {
                 ui.centered_and_justified(|ui| {
                     ui.label("Выберите страницу слева.");
                 });
@@ -1200,24 +1864,8 @@ impl eframe::App for App {
             }
         });
         self.show_crop_editor(&ctx);
+        self.show_split_dialog(&ctx);
     }
-}
-
-/// Куда встанет страница после перестановки. `insertion` — позиция в списке
-/// до изъятия; `None` — перестановка ничего не меняет.
-fn reorder_target(from: usize, insertion: usize, len: usize) -> Option<usize> {
-    if from >= len {
-        return None;
-    }
-    let insertion = insertion.min(len);
-    if insertion == from || insertion == from + 1 {
-        return None;
-    }
-    Some(if insertion > from {
-        insertion - 1
-    } else {
-        insertion
-    })
 }
 
 /// Масштаб в процентах от режима «вписать»: «вписать» — 100 %.
@@ -1252,21 +1900,304 @@ fn source_tooltip(page: &PageRef) -> String {
 mod tests {
     use super::*;
 
+    fn test_app(count: usize) -> App {
+        App {
+            pages: (0..count)
+                .map(|index| PageRef::image(format!("page-{index}.png")))
+                .collect(),
+            selection: Selection::default(),
+            preview: Preview::default(),
+            thumbs: ThumbCache::default(),
+            crop_editor: None,
+            split_dialog: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            status: String::new(),
+            image_dpi: 150.0,
+            compress_images: true,
+        }
+    }
+
+    fn page_names(app: &App) -> Vec<String> {
+        app.pages.iter().map(PageRef::file_name).collect()
+    }
+
     #[test]
-    fn reorder_target_handles_up_down_end_and_noop() {
-        // Из конца в начало.
-        assert_eq!(reorder_target(2, 0, 3), Some(0));
-        // Из начала в конец: позиция вставки до изъятия — за последней.
-        assert_eq!(reorder_target(0, 3, 3), Some(2));
-        // На одну позицию вниз.
-        assert_eq!(reorder_target(0, 2, 3), Some(1));
-        // На одну позицию вверх.
-        assert_eq!(reorder_target(2, 1, 3), Some(1));
-        // Вставка на своё же место и сразу после себя — no-op.
-        assert_eq!(reorder_target(1, 1, 3), None);
-        assert_eq!(reorder_target(1, 2, 3), None);
-        // Индекс вне списка.
-        assert_eq!(reorder_target(3, 0, 3), None);
+    fn selection_toggle_range_and_select_all() {
+        let mut selection = Selection::default();
+        selection.select_only(2);
+        assert_eq!(selection.sorted(), vec![2]);
+        assert_eq!(selection.active(), Some(2));
+
+        selection.toggle(4, 6);
+        assert_eq!(selection.sorted(), vec![2, 4]);
+        assert_eq!(selection.active(), Some(4));
+        assert_eq!(selection.anchor, Some(4));
+
+        selection.select_range(5, 6);
+        assert_eq!(selection.sorted(), vec![4, 5]);
+        assert_eq!(selection.active(), Some(5));
+
+        selection.toggle(4, 6);
+        assert_eq!(selection.sorted(), vec![5]);
+        assert_eq!(selection.active(), Some(5));
+
+        selection.select_all(3);
+        assert_eq!(selection.sorted(), vec![0, 1, 2]);
+        assert_eq!(selection.active(), Some(0));
+
+        selection.clear();
+        assert!(selection.is_empty());
+        assert_eq!(selection.active(), None);
+    }
+
+    #[test]
+    fn move_pages_moves_group_and_tracks_active() {
+        let mut app = test_app(5);
+        app.selection.select_only(1);
+        app.selection.toggle(3, 5);
+        assert_eq!(app.selection.sorted(), vec![1, 3]);
+
+        assert_eq!(app.move_pages(&[1, 3], 0), Some(0));
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-1.png",
+                "page-3.png",
+                "page-0.png",
+                "page-2.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.sorted(), vec![0, 1]);
+        // Активной была страница 3 — она стала второй в группе.
+        assert_eq!(app.selection.active(), Some(1));
+
+        // Бросок внутрь группы и сразу после неё ничего не меняет.
+        assert_eq!(app.move_pages(&[0, 1], 1), None);
+        assert_eq!(app.move_pages(&[0, 1], 2), None);
+        assert_eq!(page_names(&app)[0], "page-1.png");
+    }
+
+    #[test]
+    fn undo_redo_restores_pages_and_selection() {
+        let mut app = test_app(3);
+        app.selection.select_only(1);
+        app.rotate_selected();
+        assert_eq!(app.pages[1].rotation, 90);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        // Смена выделения — не действие для истории.
+        app.selection.select_only(2);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo();
+        assert_eq!(app.pages[1].rotation, 0);
+        assert_eq!(app.selection.active(), Some(1));
+        assert_eq!(app.redo_stack.len(), 1);
+
+        app.redo();
+        assert_eq!(app.pages[1].rotation, 90);
+        // В снимке перед отменой была выделена страница 2.
+        assert_eq!(app.selection.active(), Some(2));
+    }
+
+    #[test]
+    fn remove_group_selects_neighbor_and_undo_restores_group() {
+        let mut app = test_app(5);
+        app.selection.select_only(1);
+        app.selection.toggle(3, 5);
+        app.remove_selected();
+        assert_eq!(
+            page_names(&app),
+            vec!["page-0.png", "page-2.png", "page-4.png"]
+        );
+        // Следующая страница после удалённой группы.
+        assert_eq!(app.selection.active(), Some(1));
+        assert_eq!(app.selection.sorted(), vec![1]);
+
+        app.undo();
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-0.png",
+                "page-1.png",
+                "page-2.png",
+                "page-3.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.sorted(), vec![1, 3]);
+        assert_eq!(app.selection.active(), Some(3));
+    }
+
+    fn temp_png(name: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pdf-stitch-app-{name}-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not an image").unwrap();
+        path
+    }
+
+    #[test]
+    fn nudge_selection_moves_single_group_and_noncontiguous() {
+        let mut app = test_app(5);
+        app.selection.select_only(2);
+        app.nudge_selection(true);
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-0.png",
+                "page-2.png",
+                "page-1.png",
+                "page-3.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.active(), Some(1));
+
+        // Края списка: сдвиг невозможен, порядок не меняется.
+        app.selection.select_only(0);
+        let at_top = page_names(&app);
+        app.nudge_selection(true);
+        assert_eq!(page_names(&app), at_top);
+        app.selection.select_only(4);
+        app.nudge_selection(false);
+        assert_eq!(page_names(&app), at_top);
+
+        // Смежная группа.
+        let mut app = test_app(5);
+        app.selection.select_only(1);
+        app.selection.toggle(2, 5);
+        app.selection.toggle(3, 5);
+        app.nudge_selection(true);
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-1.png",
+                "page-2.png",
+                "page-3.png",
+                "page-0.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.sorted(), vec![0, 1, 2]);
+
+        // Несмежное выделение сдвигается как блок и становится непрерывным.
+        let mut app = test_app(5);
+        app.selection.select_only(1);
+        app.selection.toggle(3, 5);
+        app.nudge_selection(true);
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-1.png",
+                "page-3.png",
+                "page-0.png",
+                "page-2.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.sorted(), vec![0, 1]);
+    }
+
+    #[test]
+    fn nudge_selection_down_moves_group_one_step() {
+        let mut app = test_app(5);
+        app.selection.select_only(1);
+        app.selection.toggle(2, 5);
+        app.nudge_selection(false);
+        assert_eq!(
+            page_names(&app),
+            vec![
+                "page-0.png",
+                "page-3.png",
+                "page-1.png",
+                "page-2.png",
+                "page-4.png"
+            ]
+        );
+        assert_eq!(app.selection.active(), Some(3));
+    }
+
+    #[test]
+    fn undo_redo_covers_add_and_clear() {
+        let new_path = temp_png("add");
+        let mut app = test_app(2);
+        app.selection.select_only(1);
+
+        app.add_paths([new_path.clone()]);
+        assert_eq!(app.selection.active(), Some(1));
+        assert_eq!(page_names(&app).len(), 3);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        app.undo();
+        assert_eq!(page_names(&app).len(), 2);
+        assert_eq!(app.selection.active(), Some(1));
+        app.redo();
+        assert_eq!(page_names(&app).len(), 3);
+        assert_eq!(app.selection.active(), Some(1));
+
+        app.clear_pages();
+        assert!(app.pages.is_empty());
+        assert!(app.selection.is_empty());
+        app.undo();
+        assert_eq!(page_names(&app).len(), 3);
+        assert_eq!(app.selection.sorted(), vec![1]);
+        app.redo();
+        assert!(app.pages.is_empty());
+
+        let _ = std::fs::remove_file(new_path);
+    }
+
+    #[test]
+    fn undo_redo_restores_reorder() {
+        let mut app = test_app(4);
+        app.selection.select_only(2);
+        app.reorder(2, 0);
+        assert_eq!(
+            page_names(&app),
+            vec!["page-2.png", "page-0.png", "page-1.png", "page-3.png"]
+        );
+        assert_eq!(app.selection.active(), Some(0));
+
+        app.undo();
+        assert_eq!(
+            page_names(&app),
+            vec!["page-0.png", "page-1.png", "page-2.png", "page-3.png"]
+        );
+        assert_eq!(app.selection.active(), Some(2));
+
+        app.redo();
+        assert_eq!(page_names(&app)[0], "page-2.png");
+        assert_eq!(app.selection.active(), Some(0));
+    }
+
+    #[test]
+    fn undo_redo_covers_crop_apply_and_reset() {
+        let mut app = test_app(3);
+        app.selection.select_only(1);
+        let crop = CropRect::from_fractions(0.1, 0.1, 0.9, 0.9);
+
+        app.set_crop(1, Some(crop));
+        assert_eq!(app.pages[1].crop, Some(crop));
+        app.undo();
+        assert_eq!(app.pages[1].crop, None);
+        app.redo();
+        assert_eq!(app.pages[1].crop, Some(crop));
+
+        app.reset_selected_crop();
+        assert_eq!(app.pages[1].crop, None);
+        app.undo();
+        assert_eq!(app.pages[1].crop, Some(crop));
+        app.redo();
+        assert_eq!(app.pages[1].crop, None);
     }
 
     #[test]
