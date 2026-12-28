@@ -38,7 +38,7 @@ fn error(message: impl Into<String>) -> BuildError {
 }
 
 /// Параметры сборки, общие для всех страниц.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BuildOptions {
     /// DPI изображений: сколько пикселей приходится на дюйм бумаги.
     /// Для сканов обычно 300, для фото — 150. По умолчанию 150.
@@ -47,6 +47,11 @@ pub struct BuildOptions {
     pub jpeg_quality: u8,
     /// Сжимать изображения в JPEG. `false` — хранить RGB без потерь (Flate).
     pub compress_images: bool,
+    /// Верхняя граница DPI для пикселей изображений. `None` — не уменьшать
+    /// разрешение. Размер страницы при этом по-прежнему считается по
+    /// `image_dpi` (или по явному DPI страницы), поэтому уменьшение пикселей
+    /// не меняет физический размер листа.
+    pub output_dpi: Option<f32>,
 }
 
 impl Default for BuildOptions {
@@ -55,6 +60,7 @@ impl Default for BuildOptions {
             image_dpi: 150.0,
             jpeg_quality: 88,
             compress_images: true,
+            output_dpi: None,
         }
     }
 }
@@ -94,6 +100,21 @@ pub fn pdf_page_count(path: &Path) -> Result<u32, String> {
     Ok(count)
 }
 
+fn validate_options(options: &BuildOptions) -> Result<(), BuildError> {
+    if !(options.image_dpi.is_finite() && options.image_dpi > 0.0) {
+        return Err(error("DPI должно быть положительным числом"));
+    }
+    if !(1..=100).contains(&options.jpeg_quality) {
+        return Err(error("Качество JPEG должно быть в диапазоне 1..100"));
+    }
+    if let Some(output_dpi) = options.output_dpi
+        && !(output_dpi.is_finite() && output_dpi > 0.0)
+    {
+        return Err(error("DPI изображений должно быть положительным числом"));
+    }
+    Ok(())
+}
+
 /// Собрать страницы в один PDF и записать его в `output`.
 ///
 /// Запись атомарная: результат оказывается в `output` только после того, как
@@ -106,12 +127,7 @@ pub fn build_pdf(
     if pages.is_empty() {
         return Err(error("Нет страниц для сохранения"));
     }
-    if !(options.image_dpi.is_finite() && options.image_dpi > 0.0) {
-        return Err(error("DPI должно быть положительным числом"));
-    }
-    if !(1..=100).contains(&options.jpeg_quality) {
-        return Err(error("Качество JPEG должно быть в диапазоне 1..100"));
-    }
+    validate_options(options)?;
 
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
@@ -196,6 +212,251 @@ pub fn build_pdf(
         pages: total_pages,
         bytes,
     })
+}
+
+/// Отчёт о сборке с ограничением размера.
+#[derive(Clone, Debug)]
+pub struct SizeLimitedReport {
+    pub pages: usize,
+    /// Размер итогового файла.
+    pub bytes: u64,
+    pub limit_bytes: u64,
+    /// Сколько вариантов пришлось собрать, включая победителя.
+    pub attempts: usize,
+    pub has_images: bool,
+    /// Верхняя граница DPI, применённая к изображениям; `None`, если картинок нет.
+    pub output_dpi: Option<f32>,
+    /// Качество JPEG победителя; `None` для PDF-страниц и режима без JPEG.
+    pub jpeg_quality: Option<u8>,
+    pub compress_images: bool,
+}
+
+/// Собрать PDF, уложившись в `limit_bytes`.
+///
+/// Варианты (качество JPEG и, при необходимости, разрешение картинок)
+/// собираются в один временный файл в каталоге результата. В `output` файл
+/// попадает только после того, как найден вариант не больше лимита; при
+/// неудаче старый `output` остаётся нетронутым. PDF-страницы не
+/// пережимаются: их размер этими настройками не уменьшить.
+pub fn build_pdf_limited(
+    pages: &[PageRef],
+    options: &BuildOptions,
+    output: &Path,
+    limit_bytes: u64,
+) -> Result<SizeLimitedReport, BuildError> {
+    if pages.is_empty() {
+        return Err(error("Нет страниц для сохранения"));
+    }
+    if limit_bytes == 0 {
+        return Err(error("Лимит размера должен быть больше нуля"));
+    }
+    validate_options(options)?;
+
+    let (candidates, has_images) = size_limit_candidates(options, pages);
+    let candidate_path = limited_candidate_path(output)?;
+    let result = (|| -> Result<SizeLimitedReport, BuildError> {
+        let mut attempts = 0usize;
+        let mut build_at = |index: usize| -> Result<BuildReport, BuildError> {
+            attempts += 1;
+            build_pdf(pages, &candidates[index], &candidate_path)
+        };
+
+        let best = build_at(0)?;
+        let last = candidates.len().saturating_sub(1);
+        let chosen;
+        let final_report;
+        if best.bytes <= limit_bytes {
+            chosen = 0;
+            final_report = best;
+        } else if last == 0 {
+            return Err(size_limit_error(
+                limit_bytes,
+                candidates[0],
+                best.bytes,
+                has_images,
+            ));
+        } else {
+            let worst = build_at(last)?;
+            if worst.bytes > limit_bytes {
+                return Err(size_limit_error(
+                    limit_bytes,
+                    candidates[last],
+                    worst.bytes,
+                    has_images,
+                ));
+            }
+            // Размер монотонно падает вместе с качеством и DPI: ищем лучший
+            // (самый ранний) вариант, который уже помещается в лимит.
+            let mut low = 0usize;
+            let mut high = last;
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                let report = build_at(mid)?;
+                if report.bytes <= limit_bytes {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            chosen = high;
+            final_report = build_at(chosen)?;
+            if final_report.bytes > limit_bytes {
+                return Err(size_limit_error(
+                    limit_bytes,
+                    candidates[chosen],
+                    final_report.bytes,
+                    has_images,
+                ));
+            }
+        }
+
+        fs::rename(&candidate_path, output)
+            .map_err(|e| error(format!("Не удалось записать «{}»: {e}", output.display())))?;
+        let bytes = fs::metadata(output)
+            .map(|meta| meta.len())
+            .unwrap_or(final_report.bytes);
+        let winner = candidates[chosen];
+        Ok(SizeLimitedReport {
+            pages: final_report.pages,
+            bytes,
+            limit_bytes,
+            attempts,
+            has_images,
+            output_dpi: if has_images { winner.output_dpi } else { None },
+            jpeg_quality: if has_images && winner.compress_images {
+                Some(winner.jpeg_quality)
+            } else {
+                None
+            },
+            compress_images: winner.compress_images,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&candidate_path);
+    }
+    result
+}
+
+/// Временный файл, в котором перебираются варианты. Лежит рядом с итоговым,
+/// поэтому финальный rename атомарен.
+fn limited_candidate_path(output: &Path) -> Result<PathBuf, BuildError> {
+    let name = output.file_name().ok_or_else(|| {
+        error(format!(
+            "Некорректный путь сохранения: {}",
+            output.display()
+        ))
+    })?;
+    Ok(output.with_file_name(format!(
+        ".{}.{}.limit.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    )))
+}
+
+/// Кандидаты от лучшего к худшему. Сначала пробуем текущие настройки, потом
+/// снижаем качество JPEG до 60, затем разрешение картинок и уже в конце
+/// дополнительно снижаем качество на минимальном DPI. Порядок монотонный:
+/// и качество, и DPI не растут, поэтому размер файла тоже не растёт.
+fn size_limit_candidates(options: &BuildOptions, pages: &[PageRef]) -> (Vec<BuildOptions>, bool) {
+    let image_dpis: Vec<f64> = pages
+        .iter()
+        .filter_map(|page| match page.source() {
+            PageSource::Image(_) => Some(match page.dpi {
+                Some(dpi) => f64::from(dpi),
+                None => options.image_dpi as f64,
+            }),
+            PageSource::Pdf { .. } => None,
+        })
+        .collect();
+    if image_dpis.is_empty() {
+        return (
+            vec![BuildOptions {
+                output_dpi: None,
+                ..*options
+            }],
+            false,
+        );
+    }
+
+    let max_source = image_dpis.iter().copied().fold(0.0_f64, f64::max);
+    let default_top = max_source as f32;
+    let mut top_cap = options
+        .output_dpi
+        .map(|dpi| dpi.min(default_top))
+        .unwrap_or(default_top);
+    if top_cap <= 0.0 {
+        top_cap = options.image_dpi;
+    }
+
+    let mut candidates = Vec::new();
+    let mut push = |output_dpi: f32, jpeg_quality: u8| {
+        let candidate = BuildOptions {
+            output_dpi: Some(output_dpi),
+            jpeg_quality,
+            ..*options
+        };
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    let lower_caps: Vec<f32> = [
+        1000.0, 800.0, 600.0, 500.0, 400.0, 300.0, 240.0, 200.0, 160.0, 120.0, 100.0, 72.0, 50.0,
+    ]
+    .into_iter()
+    .filter(|cap| *cap < top_cap)
+    .collect();
+    let lowest_cap = lower_caps.last().copied().unwrap_or(top_cap);
+
+    if options.compress_images {
+        let top_q = options.jpeg_quality;
+        let mid_q = top_q.min(60);
+        let mut qualities = vec![top_q, 80, 70, 60];
+        qualities.retain(|quality| *quality <= top_q && *quality >= mid_q && *quality >= 1);
+        qualities.sort_unstable_by(|a, b| b.cmp(a));
+        qualities.dedup();
+        for quality in qualities {
+            push(top_cap, quality);
+        }
+        for cap in &lower_caps {
+            push(*cap, mid_q);
+        }
+        for quality in [50u8, 40, 30] {
+            if quality < mid_q {
+                push(lowest_cap, quality);
+            }
+        }
+    } else {
+        push(top_cap, options.jpeg_quality);
+        for cap in &lower_caps {
+            push(*cap, options.jpeg_quality);
+        }
+    }
+    (candidates, true)
+}
+
+fn size_limit_error(
+    limit_bytes: u64,
+    candidate: BuildOptions,
+    min_bytes: u64,
+    has_images: bool,
+) -> BuildError {
+    let detail = if !has_images {
+        "в списке только PDF-страницы, их размер этими настройками не уменьшить".to_owned()
+    } else {
+        let dpi = candidate.output_dpi.unwrap_or(0.0);
+        if candidate.compress_images {
+            format!("JPEG q={}, до {dpi:.0} DPI", candidate.jpeg_quality)
+        } else {
+            format!("без JPEG, до {dpi:.0} DPI")
+        }
+    };
+    error(format!(
+        "Не удалось уложиться в лимит {:.2} МБ: минимальный вариант {:.2} МБ ({}). Файл не изменён",
+        limit_bytes as f64 / 1_048_576.0,
+        min_bytes as f64 / 1_048_576.0,
+        detail
+    ))
 }
 
 /// Разбить список страниц на файлы по `pages_per_file` страниц.
@@ -417,22 +678,48 @@ fn append_image_page(
         _ => image,
     };
     let image = rotate_image(image, page.rotation);
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
+    let (source_width, source_height) = image.dimensions();
+    if source_width == 0 || source_height == 0 {
         return Err(error(format!(
             "Нулевой размер изображения «{}»",
             path.display()
         )));
     }
 
-    let rgb = flatten_to_rgb(&image);
-    let dpi = match page.dpi {
+    let source_dpi = match page.dpi {
         Some(0) => return Err(error("DPI страницы должно быть положительным числом")),
         Some(dpi) => f64::from(dpi),
         None => options.image_dpi as f64,
     };
-    let width_pt = width as f64 * 72.0 / dpi;
-    let height_pt = height as f64 * 72.0 / dpi;
+    let width_pt = source_width as f64 * 72.0 / source_dpi;
+    let height_pt = source_height as f64 * 72.0 / source_dpi;
+
+    // Размер страницы остаётся прежним, а пиксели уменьшаются: так лимит
+    // размера файла не меняет физический формат листа.
+    let image = match options.output_dpi {
+        Some(target_dpi) => {
+            let target_dpi = f64::from(target_dpi);
+            if target_dpi < source_dpi {
+                let scale = target_dpi / source_dpi;
+                let target_width = ((f64::from(source_width) * scale).round() as u32).max(1);
+                let target_height = ((f64::from(source_height) * scale).round() as u32).max(1);
+                if target_width < source_width || target_height < source_height {
+                    image.resize(
+                        target_width,
+                        target_height,
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                } else {
+                    image
+                }
+            } else {
+                image
+            }
+        }
+        None => image,
+    };
+    let (width, height) = image.dimensions();
+    let rgb = flatten_to_rgb(&image);
 
     let image_stream = if options.compress_images {
         let mut bytes = Vec::new();
@@ -1467,6 +1754,166 @@ mod tests {
         assert!(error.0.contains("часть 2"), "{error}");
         assert!(!dir.join("часть-01.pdf").exists());
         assert!(!second_output.exists());
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    fn noisy_image(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 5 + y * 11) % 256) as u8,
+                ((x * 13 + y * 2) % 256) as u8,
+            ])
+        })
+    }
+
+    fn embedded_image_size(doc: &Document, page_id: ObjectId) -> (i64, i64) {
+        let page = doc.get_dictionary(page_id).unwrap();
+        let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        let image_id = xobjects.get(b"Im0").unwrap().as_reference().unwrap();
+        let image = doc.get_object(image_id).unwrap().as_stream().unwrap();
+        (
+            image.dict.get(b"Width").unwrap().as_i64().unwrap(),
+            image.dict.get(b"Height").unwrap().as_i64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn output_dpi_downscales_image_and_keeps_page_box() {
+        let dir = unique_dir("output-dpi");
+        let image_path = dir.join("page.png");
+        RgbImage::from_pixel(400, 200, Rgb([40, 80, 120]))
+            .save(&image_path)
+            .unwrap();
+        let output = dir.join("out.pdf");
+
+        let page = PageRef::image(&image_path).with_dpi(200);
+        let options = BuildOptions {
+            output_dpi: Some(100.0),
+            compress_images: false,
+            ..Default::default()
+        };
+        build_pdf(&[page], &options, &output).unwrap();
+
+        let doc = Document::load(&output).unwrap();
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let box_array = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        // 400x200 при 200 dpi — по-прежнему 144x72 pt.
+        assert_eq!(box_array[2].as_float().unwrap(), 144.0);
+        assert_eq!(box_array[3].as_float().unwrap(), 72.0);
+        // А пикселей в картинке стало вдвое меньше.
+        assert_eq!(embedded_image_size(&doc, page_id), (200, 100));
+    }
+
+    #[test]
+    fn limited_build_fits_and_reports_parameters() {
+        let dir = unique_dir("limited-ok");
+        let image_path = dir.join("page.png");
+        noisy_image(400, 300).save(&image_path).unwrap();
+        let page = PageRef::image(&image_path).with_dpi(300);
+        let output = dir.join("out.pdf");
+        let limit = 10 * 1_048_576;
+
+        let report = build_pdf_limited(&[page], &BuildOptions::default(), &output, limit).unwrap();
+        assert!(report.has_images);
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.output_dpi, Some(300.0));
+        assert_eq!(report.jpeg_quality, Some(88));
+        assert!(report.compress_images);
+        assert_eq!(report.attempts, 1);
+        assert!(report.bytes <= limit);
+        assert_eq!(fs::metadata(&output).unwrap().len(), report.bytes);
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn limited_build_reduces_quality_when_needed() {
+        let dir = unique_dir("limited-quality");
+        let image_path = dir.join("page.png");
+        noisy_image(600, 450).save(&image_path).unwrap();
+        let page = PageRef::image(&image_path).with_dpi(300);
+        let options = BuildOptions::default();
+        let baseline = dir.join("baseline.pdf");
+        let base = build_pdf(std::slice::from_ref(&page), &options, &baseline).unwrap();
+
+        let output = dir.join("limited.pdf");
+        let limit = base.bytes - 1;
+        let report =
+            build_pdf_limited(std::slice::from_ref(&page), &options, &output, limit).unwrap();
+        assert!(report.bytes <= limit);
+        assert!(report.attempts > 1, "лимит должен был потребовать подбора");
+        assert!(
+            report.jpeg_quality.unwrap_or(88) < 88 || report.output_dpi.unwrap_or(300.0) < 300.0,
+            "параметры не изменились: {:?}",
+            report
+        );
+        assert_eq!(fs::metadata(&output).unwrap().len(), report.bytes);
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn limited_build_failure_keeps_existing_output_and_cleans_up() {
+        let dir = unique_dir("limited-fail");
+        let image_path = dir.join("page.png");
+        noisy_image(300, 200).save(&image_path).unwrap();
+        let page = PageRef::image(&image_path).with_dpi(300);
+        let output = dir.join("out.pdf");
+        build_pdf(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &output,
+        )
+        .unwrap();
+        let old = fs::read(&output).unwrap();
+
+        let error = build_pdf_limited(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &output,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("лимит"), "{error}");
+        assert!(error.0.contains("Файл не изменён"), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), old);
+        assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
+    }
+
+    #[test]
+    fn limited_build_without_images_reports_pdf_only() {
+        let dir = unique_dir("limited-pdf");
+        let source = dir.join("source.pdf");
+        make_pdf(&source, [0, 0, 200, 300], false, 0);
+        let page = PageRef::pdf(&source, 0);
+        let output = dir.join("out.pdf");
+
+        let report = build_pdf_limited(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &output,
+            10 * 1_048_576,
+        )
+        .unwrap();
+        assert!(!report.has_images);
+        assert_eq!(report.output_dpi, None);
+        assert_eq!(report.jpeg_quality, None);
+        assert!(report.bytes <= 10 * 1_048_576);
+
+        let error = build_pdf_limited(
+            std::slice::from_ref(&page),
+            &BuildOptions::default(),
+            &output,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.0.contains("PDF-страницы"), "{error}");
         assert!(!dir_has_temp(&dir), "временный файл остался в {:?}", dir);
     }
 

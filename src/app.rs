@@ -1,7 +1,7 @@
 //! Окно приложения: список страниц слева, превью по центру, действия сверху.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -494,6 +494,8 @@ pub struct App {
     status: String,
     image_dpi: f32,
     compress_images: bool,
+    limit_size: bool,
+    limit_mb: f32,
     scan_dialog: Option<ScanDialog>,
     scan_job: Option<ScanJob>,
     print_dialog: Option<PrintDialog>,
@@ -551,6 +553,8 @@ impl App {
                 .to_owned(),
             image_dpi: 150.0,
             compress_images: true,
+            limit_size: false,
+            limit_mb: 2.0,
             scan_dialog: None,
             scan_job: None,
             print_dialog: None,
@@ -743,6 +747,7 @@ impl App {
             image_dpi: self.image_dpi,
             jpeg_quality: 88,
             compress_images: self.compress_images,
+            output_dpi: None,
         }
     }
 
@@ -1356,6 +1361,21 @@ impl App {
             };
             return;
         }
+        let limit_bytes = if self.limit_size {
+            if !self.limit_mb.is_finite() || self.limit_mb <= 0.0 {
+                self.status = "Лимит размера должен быть больше нуля".to_owned();
+                return;
+            }
+            let bytes = (f64::from(self.limit_mb) * 1_048_576.0).round();
+            if bytes < 1.0 {
+                self.status = "Лимит размера слишком мал".to_owned();
+                return;
+            }
+            Some(bytes as u64)
+        } else {
+            None
+        };
+
         let default_name = if only_selected {
             "выбранные.pdf"
         } else {
@@ -1370,6 +1390,18 @@ impl App {
         };
 
         let options = self.build_options();
+        if let Some(limit_bytes) = limit_bytes {
+            match build::build_pdf_limited(&pages, &options, &path, limit_bytes) {
+                Ok(report) => {
+                    self.status = size_limited_status(&path, &report);
+                }
+                Err(error) => {
+                    self.status = format!("Ошибка сохранения: {error}");
+                }
+            }
+            return;
+        }
+
         match build::build_pdf(&pages, &options, &path) {
             Ok(report) => {
                 self.status = format!(
@@ -1410,13 +1442,17 @@ impl App {
         let options = self.build_options();
         match build::split_pdf(&self.pages, &options, &directory, prefix, pages_per_file) {
             Ok(report) => {
-                self.status = format!(
+                let mut status = format!(
                     "Готово: {} файлов · страниц: {} · {:.1} МБ · {}",
                     report.files.len(),
                     report.pages,
                     report.bytes as f64 / 1_048_576.0,
                     directory.display()
                 );
+                if self.limit_size {
+                    status.push_str(" · лимит размера не применялся");
+                }
+                self.status = status;
                 SplitAttempt::Done
             }
             Err(error) => {
@@ -2439,6 +2475,21 @@ impl eframe::App for App {
                         "Для сканов это сильно уменьшает файл. Снимите флажок, \
                          если нужна потеря без потерь (файл будет больше).",
                     );
+                ui.checkbox(&mut self.limit_size, "Ограничить размер")
+                    .on_hover_text(
+                        "Подобрать качество JPEG и разрешение картинок, чтобы \
+                         итоговый PDF уложился в лимит. Применяется к «Сохранить \
+                         PDF…» и «Сохранить выбранные…»; «Разбить» не ограничивает. \
+                         Файл заменяется только после удачного варианта.",
+                    );
+                ui.add_enabled(
+                    self.limit_size,
+                    egui::DragValue::new(&mut self.limit_mb)
+                        .range(0.1..=1000.0)
+                        .speed(0.1)
+                        .suffix(" МБ"),
+                )
+                .on_hover_text("Максимальный размер итогового PDF");
                 ui.separator();
                 if ui
                     .add_enabled(has_pages, egui::Button::new("Сохранить PDF…"))
@@ -2867,6 +2918,54 @@ fn source_tooltip(page: &PageRef) -> String {
     }
 }
 
+/// Строка состояния после сохранения с лимитом размера.
+fn size_limited_status(path: &Path, report: &build::SizeLimitedReport) -> String {
+    let mut parts = vec![
+        format!("Готово: {}", path.display()),
+        format!("страниц: {}", report.pages),
+        format!(
+            "{} МБ / лимит {} МБ",
+            format_mb(report.bytes as f64 / 1_048_576.0),
+            format_mb(report.limit_bytes as f64 / 1_048_576.0)
+        ),
+    ];
+    if !report.has_images {
+        parts.push("PDF-страницы не пережимаются".to_owned());
+    } else if let Some(quality) = report.jpeg_quality {
+        parts.push(format!(
+            "JPEG q={quality} · до {} DPI",
+            format_dpi(report.output_dpi.unwrap_or(0.0))
+        ));
+    } else {
+        parts.push(format!(
+            "без JPEG · до {} DPI",
+            format_dpi(report.output_dpi.unwrap_or(0.0))
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// Мегабайты с двумя знаками, но без лишнего нуля: `2.0`, `1.84`.
+fn format_mb(value: f64) -> String {
+    let mut text = format!("{value:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.push('0');
+    }
+    text
+}
+
+/// DPI без дробной части, если она не нужна.
+fn format_dpi(dpi: f32) -> String {
+    if (dpi - dpi.round()).abs() < 0.05 {
+        format!("{dpi:.0}")
+    } else {
+        format!("{dpi:.1}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2886,6 +2985,8 @@ mod tests {
             status: String::new(),
             image_dpi: 150.0,
             compress_images: true,
+            limit_size: false,
+            limit_mb: 2.0,
             scan_dialog: None,
             scan_job: None,
             print_dialog: None,
@@ -3108,6 +3209,49 @@ mod tests {
             ]
         );
         assert_eq!(app.selection.active(), Some(3));
+    }
+
+    #[test]
+    fn size_limit_formatting_is_readable() {
+        assert_eq!(format_mb(1.84), "1.84");
+        assert_eq!(format_mb(2.0), "2.0");
+        assert_eq!(format_mb(2.5), "2.5");
+        assert_eq!(format_mb(100.0), "100.0");
+        assert_eq!(format_dpi(120.0), "120");
+        assert_eq!(format_dpi(120.5), "120.5");
+    }
+
+    #[test]
+    fn size_limited_status_shows_size_limit_and_parameters() {
+        let report = build::SizeLimitedReport {
+            pages: 3,
+            bytes: 1_929_380,
+            limit_bytes: 2 * 1_048_576,
+            attempts: 4,
+            has_images: true,
+            output_dpi: Some(120.0),
+            jpeg_quality: Some(60),
+            compress_images: true,
+        };
+        assert_eq!(
+            size_limited_status(Path::new("out.pdf"), &report),
+            "Готово: out.pdf · страниц: 3 · 1.84 МБ / лимит 2.0 МБ · JPEG q=60 · до 120 DPI"
+        );
+
+        let no_images = build::SizeLimitedReport {
+            pages: 1,
+            bytes: 100_000,
+            limit_bytes: 2 * 1_048_576,
+            attempts: 1,
+            has_images: false,
+            output_dpi: None,
+            jpeg_quality: None,
+            compress_images: true,
+        };
+        assert!(
+            size_limited_status(Path::new("pdf.pdf"), &no_images)
+                .contains("PDF-страницы не пережимаются")
+        );
     }
 
     #[test]
