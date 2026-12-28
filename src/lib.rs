@@ -4,5 +4,6 @@
 //! Отдельное ядро позволяет тестировать сборку PDF без окна и дисплея.
 
 pub mod build;
+pub mod devices;
 pub mod model;
 pub mod preview;

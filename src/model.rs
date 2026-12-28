@@ -102,6 +102,10 @@ pub struct PageRef {
     pub rotation: u16,
     /// Кадрирование страницы-изображения. `None` — страница целиком.
     pub crop: Option<CropRect>,
+    /// Явный DPI страницы-изображения. `None` — используется общий DPI из
+    /// панели. Сканер задаёт его сам, чтобы страницы 300 dpi не зависели от
+    /// настройки, оставшейся от фотографий.
+    pub dpi: Option<u32>,
 }
 
 impl PageRef {
@@ -110,6 +114,7 @@ impl PageRef {
             source: PageSource::Image(path.into()),
             rotation: 0,
             crop: None,
+            dpi: None,
         }
     }
 
@@ -121,6 +126,7 @@ impl PageRef {
             },
             rotation: 0,
             crop: None,
+            dpi: None,
         }
     }
 
@@ -131,6 +137,12 @@ impl PageRef {
     /// Повернуть страницу на 90° по часовой стрелке.
     pub fn rotate_cw(&mut self) {
         self.rotation = (self.rotation + 90) % 360;
+    }
+
+    /// Задать явный DPI страницы (например, для только что отсканированной).
+    pub fn with_dpi(mut self, dpi: u32) -> Self {
+        self.dpi = Some(dpi);
+        self
     }
 
     pub fn file_name(&self) -> String {
@@ -203,6 +215,14 @@ mod tests {
             );
         }
         assert_eq!(CropRect::FULL.pixel_box(0, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn explicit_dpi_is_optional_and_settable() {
+        assert_eq!(PageRef::image("scan.jpg").dpi, None);
+        assert_eq!(PageRef::image("scan.jpg").with_dpi(300).dpi, Some(300));
+        // У страницы PDF собственного DPI нет: размер задаёт её MediaBox.
+        assert_eq!(PageRef::pdf("doc.pdf", 0).dpi, None);
     }
 
     #[test]

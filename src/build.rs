@@ -426,7 +426,11 @@ fn append_image_page(
     }
 
     let rgb = flatten_to_rgb(&image);
-    let dpi = options.image_dpi as f64;
+    let dpi = match page.dpi {
+        Some(0) => return Err(error("DPI страницы должно быть положительным числом")),
+        Some(dpi) => f64::from(dpi),
+        None => options.image_dpi as f64,
+    };
     let width_pt = width as f64 * 72.0 / dpi;
     let height_pt = height as f64 * 72.0 / dpi;
 
@@ -976,6 +980,33 @@ mod tests {
         assert_eq!(box_array[2].as_float().unwrap(), 50.0);
         assert_eq!(box_array[3].as_float().unwrap(), 100.0);
         assert!(page.get(b"Rotate").is_err());
+    }
+
+    #[test]
+    fn page_dpi_overrides_global_dpi() {
+        let dir = unique_dir("page-dpi");
+        let image_path = dir.join("page.png");
+        RgbImage::from_pixel(300, 150, Rgb([0, 0, 255]))
+            .save(&image_path)
+            .unwrap();
+        let output = dir.join("out.pdf");
+
+        // Общий DPI — 72, но у страницы явно 300: 300x150 пикселей при 300 dpi
+        // дают 72x36 pt, а не 300x150 pt.
+        let page = PageRef::image(&image_path).with_dpi(300);
+        let options = BuildOptions {
+            image_dpi: 72.0,
+            compress_images: false,
+            ..Default::default()
+        };
+        build_pdf(&[page], &options, &output).unwrap();
+
+        let doc = Document::load(&output).unwrap();
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let box_array = page.get(b"MediaBox").unwrap().as_array().unwrap();
+        assert_eq!(box_array[2].as_float().unwrap(), 72.0);
+        assert_eq!(box_array[3].as_float().unwrap(), 36.0);
     }
 
     #[test]

@@ -3,10 +3,15 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
 use pdf_stitch::build::{self, BuildOptions};
+use pdf_stitch::devices::{
+    self, ScanColor, ScanControl, ScanDone, ScanEvent, ScanRequest, ScannerInfo, ScannerSource,
+};
 use pdf_stitch::model::{CropRect, PageRef, PageSource, is_image_path, is_pdf_path};
 use pdf_stitch::preview;
 
@@ -254,6 +259,229 @@ impl ThumbCache {
     }
 }
 
+/// Состояние диалога сканирования. Сканеры ищутся в фоне: перечисление
+/// сетевых WIA-устройств может занять секунды.
+struct ScanDialog {
+    listing: Option<Receiver<Result<Vec<ScannerInfo>, String>>>,
+    devices: Vec<ScannerInfo>,
+    device_id: Option<String>,
+    source_id: Option<String>,
+    dpi: u32,
+    color: ScanColor,
+    duplex: bool,
+    message: Option<String>,
+    /// Первый кадр модального окна: клик, которым его открыли, ещё «висит»
+    /// в этом кадре и не должен считаться кликом по затемнению.
+    just_opened: bool,
+}
+
+impl ScanDialog {
+    fn begin_listing(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pdf-stitch-scan-list".to_owned())
+            .spawn(move || {
+                let result = devices::list_scanners();
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            });
+        self.message = None;
+        match spawned {
+            Ok(_) => self.listing = Some(receiver),
+            Err(error) => {
+                self.listing = None;
+                self.message = Some(format!("Не удалось запустить поиск сканеров: {error}"));
+            }
+        }
+    }
+
+    fn poll_listing(&mut self) {
+        let Some(receiver) = self.listing.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.listing = None;
+                self.message = Some("Поиск сканеров завершился без результата".to_owned());
+                return;
+            }
+        };
+        self.listing = None;
+        match result {
+            Ok(devices) => {
+                self.devices = devices;
+                self.normalize_selection();
+                if self.devices.is_empty() {
+                    self.message = Some(
+                        "Сканеры не найдены. Проверьте, что сканер включён и его драйвер установлен."
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(error) => {
+                self.devices.clear();
+                self.device_id = None;
+                self.source_id = None;
+                self.duplex = false;
+                self.message = Some(error);
+            }
+        }
+    }
+
+    fn selected_device(&self) -> Option<&ScannerInfo> {
+        self.devices
+            .iter()
+            .find(|device| Some(device.id.as_str()) == self.device_id.as_deref())
+    }
+
+    fn selected_source(&self) -> Option<&ScannerSource> {
+        let sources = self
+            .selected_device()
+            .map(|device| device.sources.as_slice())?;
+        sources
+            .iter()
+            .find(|source| Some(source.id.as_str()) == self.source_id.as_deref())
+    }
+
+    /// Не оставлять выбранным устройство или источник, которого больше нет в
+    /// списке; у автоподатчика по умолчанию выбрать лицевую сторону.
+    fn normalize_selection(&mut self) {
+        if !self
+            .devices
+            .iter()
+            .any(|device| Some(device.id.as_str()) == self.device_id.as_deref())
+        {
+            self.device_id = self.devices.first().map(|device| device.id.clone());
+        }
+        let sources = self
+            .selected_device()
+            .map(|device| device.sources.as_slice())
+            .unwrap_or(&[]);
+        if !sources
+            .iter()
+            .any(|source| Some(source.id.as_str()) == self.source_id.as_deref())
+        {
+            self.source_id = sources
+                .iter()
+                .find(|source| !source.feeder)
+                .or_else(|| sources.first())
+                .map(|source| source.id.clone());
+        }
+        if !self
+            .selected_source()
+            .is_some_and(ScannerSource::supports_duplex)
+        {
+            self.duplex = false;
+        }
+    }
+}
+
+/// Идущее сканирование. Готовые страницы копятся до конца: так добавление
+/// всех страниц попадает в историю одним действием.
+struct ScanJob {
+    receiver: Receiver<ScanEvent>,
+    control: Option<ScanControl>,
+    paths: Vec<PathBuf>,
+    dpi: u32,
+    progress: String,
+    message: Option<String>,
+}
+
+/// Результат фонового перечисления принтеров.
+struct PrinterList {
+    printers: Vec<String>,
+    default: Option<String>,
+}
+
+struct PrintDialog {
+    listing: Option<Receiver<Result<PrinterList, String>>>,
+    printers: Vec<String>,
+    printer: Option<String>,
+    only_selected: bool,
+    copies: u16,
+    message: Option<String>,
+    just_opened: bool,
+}
+
+impl PrintDialog {
+    /// Перечисление принтеров может ждать недоступный сетевой принтер,
+    /// поэтому и список, и принтер по умолчанию запрашиваются в фоне.
+    fn begin_listing(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pdf-stitch-print-list".to_owned())
+            .spawn(move || {
+                let result = devices::list_printers().map(|printers| PrinterList {
+                    printers,
+                    default: devices::default_printer(),
+                });
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            });
+        self.message = None;
+        match spawned {
+            Ok(_) => self.listing = Some(receiver),
+            Err(error) => {
+                self.listing = None;
+                self.message = Some(format!("Не удалось запустить поиск принтеров: {error}"));
+            }
+        }
+    }
+
+    fn poll_listing(&mut self) {
+        let Some(receiver) = self.listing.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.listing = None;
+                self.message = Some("Поиск принтеров завершился без результата".to_owned());
+                return;
+            }
+        };
+        self.listing = None;
+        match result {
+            Ok(PrinterList { printers, default }) => {
+                let keep_selected = self
+                    .printer
+                    .as_ref()
+                    .is_some_and(|printer| printers.iter().any(|candidate| candidate == printer));
+                self.printers = printers;
+                if !keep_selected {
+                    self.printer = default
+                        .filter(|name| self.printers.iter().any(|candidate| candidate == name))
+                        .or_else(|| self.printers.first().cloned());
+                }
+                self.message = if self.printers.is_empty() {
+                    Some(
+                        "Принтеры не найдены. Проверьте, что принтер установлен в Windows."
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+            }
+            Err(error) => {
+                self.printers.clear();
+                self.printer = None;
+                self.message = Some(error);
+            }
+        }
+    }
+}
+
+struct PrintJob {
+    receiver: Receiver<Result<(), String>>,
+    printer: String,
+    pages: usize,
+}
+
 pub struct App {
     pages: Vec<PageRef>,
     selection: Selection,
@@ -266,6 +494,14 @@ pub struct App {
     status: String,
     image_dpi: f32,
     compress_images: bool,
+    scan_dialog: Option<ScanDialog>,
+    scan_job: Option<ScanJob>,
+    print_dialog: Option<PrintDialog>,
+    print_job: Option<PrintJob>,
+    /// Временная папка для отсканированных страниц и PDF для печати.
+    /// Удаляется при закрытии приложения.
+    temp_dir: PathBuf,
+    temp_seq: u64,
 }
 
 enum Action {
@@ -283,6 +519,8 @@ enum Action {
     StartSplit,
     StartCrop,
     ResetCrop,
+    StartScan,
+    StartPrint,
     Undo,
     Redo,
     Select { index: usize, mode: SelectMode },
@@ -294,6 +532,12 @@ enum Action {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
         install_fonts(&cc.egui_ctx);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let temp_dir =
+            std::env::temp_dir().join(format!("pdf-stitch-{}-{nanos}", std::process::id()));
         let mut app = Self {
             pages: Vec::new(),
             selection: Selection::default(),
@@ -307,6 +551,12 @@ impl App {
                 .to_owned(),
             image_dpi: 150.0,
             compress_images: true,
+            scan_dialog: None,
+            scan_job: None,
+            print_dialog: None,
+            print_job: None,
+            temp_dir,
+            temp_seq: 0,
         };
         if !initial_paths.is_empty() {
             app.add_paths(initial_paths);
@@ -319,6 +569,16 @@ impl App {
     }
 
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.add_paths_with_dpi(paths, None);
+    }
+
+    /// Добавить страницы; `image_dpi` — явный DPI для картинок (отсканированные
+    /// страницы хранят DPI драйвера, а не общий DPI из панели).
+    fn add_paths_with_dpi(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        image_dpi: Option<u32>,
+    ) {
         let before = self.snapshot();
         let mut added = 0usize;
         let mut duplicates = 0usize;
@@ -339,6 +599,7 @@ impl App {
                 for entry in entries {
                     self.add_file(
                         entry,
+                        image_dpi,
                         &mut added,
                         &mut duplicates,
                         &mut unsupported,
@@ -348,6 +609,7 @@ impl App {
             } else if path.is_file() {
                 self.add_file(
                     path,
+                    image_dpi,
                     &mut added,
                     &mut duplicates,
                     &mut unsupported,
@@ -385,13 +647,17 @@ impl App {
     fn add_file(
         &mut self,
         path: PathBuf,
+        image_dpi: Option<u32>,
         added: &mut usize,
         duplicates: &mut usize,
         unsupported: &mut usize,
         errors: &mut Vec<String>,
     ) {
         if is_image_path(&path) {
-            let page = PageRef::image(path);
+            let page = match image_dpi {
+                Some(dpi) => PageRef::image(path).with_dpi(dpi),
+                None => PageRef::image(path),
+            };
             if self.contains_source(&page) {
                 *duplicates += 1;
             } else {
@@ -465,6 +731,8 @@ impl App {
             Action::Reorder { from, insertion } => self.reorder(from, insertion),
             Action::StartCrop => self.open_crop_editor(ctx),
             Action::ResetCrop => self.reset_selected_crop(),
+            Action::StartScan => self.open_scan_dialog(ctx),
+            Action::StartPrint => self.open_print_dialog(ctx),
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
         }
@@ -756,6 +1024,318 @@ impl App {
             )
         };
         self.record(before);
+    }
+
+    /// Уникальная временная папка для одной операции (сканирование).
+    fn reserve_temp_dir(&mut self, prefix: &str) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&self.temp_dir)
+            .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+        self.temp_seq += 1;
+        let dir = self.temp_dir.join(format!("{prefix}-{:04}", self.temp_seq));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("Не удалось создать папку «{}»: {error}", dir.display()))?;
+        Ok(dir)
+    }
+
+    /// Уникальный временный файл (PDF для печати).
+    fn reserve_temp_file(&mut self, prefix: &str, extension: &str) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&self.temp_dir)
+            .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+        self.temp_seq += 1;
+        Ok(self
+            .temp_dir
+            .join(format!("{prefix}-{:04}.{extension}", self.temp_seq)))
+    }
+
+    fn open_scan_dialog(&mut self, ctx: &egui::Context) {
+        if self.scan_job.is_some() {
+            self.status = "Сканирование уже идёт".to_owned();
+            return;
+        }
+        let mut dialog = ScanDialog {
+            listing: None,
+            devices: Vec::new(),
+            device_id: None,
+            source_id: None,
+            dpi: 300,
+            color: ScanColor::Color,
+            duplex: false,
+            message: None,
+            just_opened: true,
+        };
+        dialog.begin_listing(ctx);
+        self.scan_dialog = Some(dialog);
+    }
+
+    fn begin_scan_from_dialog(&mut self, ctx: &egui::Context) {
+        if self.scan_job.is_some() {
+            return;
+        }
+        let Some(dialog) = self.scan_dialog.as_ref() else {
+            return;
+        };
+        let Some(device) = dialog.selected_device() else {
+            if let Some(dialog) = &mut self.scan_dialog {
+                dialog.message = Some("Сначала выберите сканер".to_owned());
+            }
+            return;
+        };
+        let request = ScanRequest {
+            device_id: device.id.clone(),
+            source_id: dialog.source_id.clone(),
+            dpi: dialog.dpi,
+            color: dialog.color,
+            duplex: dialog.duplex
+                && dialog
+                    .selected_source()
+                    .is_some_and(ScannerSource::supports_duplex),
+        };
+        let out_dir = match self.reserve_temp_dir("scan") {
+            Ok(dir) => dir,
+            Err(error) => {
+                if let Some(dialog) = &mut self.scan_dialog {
+                    dialog.message = Some(error);
+                }
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        match devices::start_scan(&request, out_dir, sender) {
+            Ok(control) => {
+                self.scan_job = Some(ScanJob {
+                    receiver,
+                    control: Some(control),
+                    paths: Vec::new(),
+                    dpi: request.dpi,
+                    progress: "Запуск сканера…".to_owned(),
+                    message: None,
+                });
+                self.status = "Идёт сканирование…".to_owned();
+                if let Some(dialog) = &mut self.scan_dialog {
+                    dialog.message = None;
+                }
+            }
+            Err(error) => {
+                if let Some(dialog) = &mut self.scan_dialog {
+                    dialog.message = Some(error.clone());
+                }
+                self.status = format!("Ошибка сканирования: {error}");
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn poll_scan_job(&mut self) {
+        let mut events = Vec::new();
+        if let Some(job) = self.scan_job.as_ref() {
+            while let Ok(event) = job.receiver.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                ScanEvent::Progress(progress) => {
+                    if let Some(job) = &mut self.scan_job {
+                        job.progress = progress;
+                    }
+                }
+                ScanEvent::Page(Ok(path)) => {
+                    if let Some(job) = &mut self.scan_job {
+                        job.paths.push(path);
+                    }
+                }
+                ScanEvent::Page(Err(error)) => {
+                    if let Some(job) = &mut self.scan_job {
+                        job.message = Some(error);
+                    }
+                }
+                ScanEvent::Done(done) => {
+                    if let Some(job) = self.scan_job.take() {
+                        self.finish_scan(job, done);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish_scan(&mut self, job: ScanJob, done: ScanDone) {
+        let pages = job.paths.len();
+        if !job.paths.is_empty() {
+            self.add_paths_with_dpi(job.paths, Some(job.dpi));
+        }
+
+        if done.cancelled {
+            self.scan_dialog = None;
+            self.status = if pages == 0 {
+                "Сканирование остановлено".to_owned()
+            } else {
+                format!("Сканирование остановлено · добавлено страниц: {pages}")
+            };
+            return;
+        }
+
+        let error = done.error.or(job.message);
+        if let Some(error) = error {
+            if let Some(dialog) = &mut self.scan_dialog {
+                dialog.message = Some(error.clone());
+            }
+            self.status = if pages == 0 {
+                format!("Ошибка сканирования: {error}")
+            } else {
+                format!("Добавлено страниц: {pages} · ошибка сканирования: {error}")
+            };
+            return;
+        }
+
+        if pages == 0 {
+            let error = "Сканер не вернул ни одной страницы".to_owned();
+            if let Some(dialog) = &mut self.scan_dialog {
+                dialog.message = Some(error.clone());
+            }
+            self.status = format!("Ошибка сканирования: {error}");
+            return;
+        }
+
+        self.scan_dialog = None;
+        self.status = format!("Отсканировано страниц: {pages}");
+    }
+
+    fn open_print_dialog(&mut self, ctx: &egui::Context) {
+        let mut dialog = PrintDialog {
+            listing: None,
+            printers: Vec::new(),
+            printer: None,
+            only_selected: false,
+            copies: 1,
+            message: None,
+            just_opened: true,
+        };
+        dialog.begin_listing(ctx);
+        self.print_dialog = Some(dialog);
+    }
+
+    fn start_print(&mut self, ctx: &egui::Context) {
+        if self.print_job.is_some() {
+            return;
+        }
+        let Some(dialog) = self.print_dialog.as_ref() else {
+            return;
+        };
+        let Some(printer) = dialog.printer.clone() else {
+            if let Some(dialog) = &mut self.print_dialog {
+                dialog.message = Some("Сначала выберите принтер".to_owned());
+            }
+            return;
+        };
+        let only_selected = dialog.only_selected && !self.selection.is_empty();
+        let copies = dialog.copies;
+        let pages: Vec<PageRef> = if only_selected {
+            self.selection
+                .sorted()
+                .into_iter()
+                .filter_map(|index| self.pages.get(index).cloned())
+                .collect()
+        } else {
+            self.pages.clone()
+        };
+        if pages.is_empty() {
+            let message = if only_selected {
+                "Нечего печатать: страницы не выбраны".to_owned()
+            } else {
+                "Нечего печатать: список страниц пуст".to_owned()
+            };
+            if let Some(dialog) = &mut self.print_dialog {
+                dialog.message = Some(message.clone());
+            }
+            self.status = message;
+            return;
+        }
+
+        let temp_pdf = match self.reserve_temp_file("print", "pdf") {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(dialog) = &mut self.print_dialog {
+                    dialog.message = Some(error.clone());
+                }
+                self.status = format!("Ошибка печати: {error}");
+                return;
+            }
+        };
+        let options = self.build_options();
+        let page_count = pages.len();
+        let printer_for_thread = printer.clone();
+        let pdf_for_thread = temp_pdf.clone();
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pdf-stitch-print".to_owned())
+            .spawn(move || {
+                let result = devices::print_document(
+                    &pages,
+                    &options,
+                    &printer_for_thread,
+                    copies,
+                    &pdf_for_thread,
+                );
+                let _ = std::fs::remove_file(&pdf_for_thread);
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.print_job = Some(PrintJob {
+                    receiver,
+                    printer: printer.clone(),
+                    pages: page_count,
+                });
+                self.print_dialog = None;
+                self.status = format!("Печать: {printer}…");
+            }
+            Err(error) => {
+                let message = format!("Не удалось запустить печать: {error}");
+                if let Some(dialog) = &mut self.print_dialog {
+                    dialog.message = Some(message.clone());
+                }
+                self.status = message;
+            }
+        }
+    }
+
+    fn open_printer_properties(&mut self) {
+        let Some(printer) = self.print_dialog.as_ref().and_then(|d| d.printer.clone()) else {
+            return;
+        };
+        if let Err(error) = devices::open_printer_preferences(&printer) {
+            if let Some(dialog) = &mut self.print_dialog {
+                dialog.message = Some(error.clone());
+            }
+            self.status = format!("Ошибка принтера: {error}");
+        }
+    }
+
+    fn poll_print_job(&mut self) {
+        let Some(job) = self.print_job.as_ref() else {
+            return;
+        };
+        let printer = job.printer.clone();
+        let pages = job.pages;
+        let received = job.receiver.try_recv();
+        match received {
+            Ok(Ok(())) => {
+                self.print_job = None;
+                self.status = format!("Задание отправлено на печать: {printer} · страниц: {pages}");
+            }
+            Ok(Err(error)) => {
+                self.print_job = None;
+                self.status = format!("Ошибка печати: {error}");
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.print_job = None;
+                self.status = "Ошибка печати: поток печати завершился неожиданно".to_owned();
+            }
+        }
     }
 
     fn save(&mut self, only_selected: bool) {
@@ -1167,6 +1747,346 @@ impl App {
         });
     }
 
+    fn show_scan_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(dialog) = self.scan_dialog.as_mut() {
+            dialog.poll_listing();
+        }
+        let Some(mut dialog) = self.scan_dialog.take() else {
+            return;
+        };
+        let scanning = self.scan_job.is_some();
+        let (progress, scanned_pages) = match &self.scan_job {
+            Some(job) => (job.progress.clone(), job.paths.len()),
+            None => (String::new(), 0),
+        };
+        let mut start_scan = false;
+        let mut cancel_scan = false;
+        let mut close = false;
+        let mut refresh = false;
+        let old_device = dialog.device_id.clone();
+        let old_source = dialog.source_id.clone();
+        let modal = egui::Modal::new(egui::Id::unique("scan-modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Сканирование");
+            if scanning {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if progress.is_empty() {
+                        ui.label("Идёт сканирование…");
+                    } else {
+                        ui.label(&progress);
+                    }
+                });
+                ui.label(format!("Получено страниц: {scanned_pages}"));
+                ui.label("Страницы добавятся в список по окончании сканирования.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Остановить сканирование").clicked() {
+                        cancel_scan = true;
+                    }
+                });
+            } else if dialog.listing.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Поиск сканеров в системе…");
+                });
+                ui.add_space(8.0);
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
+            } else {
+                ui.label("Приложение использует установленный в Windows драйвер WIA.");
+                ui.add_space(4.0);
+                if let Some(message) = &dialog.message {
+                    ui.colored_label(egui::Color32::from_rgb(200, 60, 60), message);
+                    ui.add_space(4.0);
+                }
+                if dialog.devices.is_empty() {
+                    ui.label("Подключите сканер и обновите список.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Найти сканеры").clicked() {
+                            refresh = true;
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Сканер:");
+                        let selected_name = dialog
+                            .selected_device()
+                            .map(|device| device.name.clone())
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("scan-device")
+                            .selected_text(selected_name)
+                            .width(330.0)
+                            .show_ui(ui, |ui| {
+                                for device in &dialog.devices {
+                                    ui.selectable_value(
+                                        &mut dialog.device_id,
+                                        Some(device.id.clone()),
+                                        &device.name,
+                                    );
+                                }
+                            });
+                    });
+                    let sources = dialog
+                        .selected_device()
+                        .map(|device| device.sources.clone())
+                        .unwrap_or_default();
+                    if sources.is_empty() {
+                        ui.label("Источник: авто");
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Источник:");
+                            let selected_label = dialog
+                                .selected_source()
+                                .map(|source| source.label.clone())
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("scan-source")
+                                .selected_text(selected_label)
+                                .width(330.0)
+                                .show_ui(ui, |ui| {
+                                    for source in &sources {
+                                        ui.selectable_value(
+                                            &mut dialog.source_id,
+                                            Some(source.id.clone()),
+                                            &source.label,
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("DPI:");
+                        ui.add(
+                            egui::DragValue::new(&mut dialog.dpi)
+                                .range(50..=1200)
+                                .speed(1.0)
+                                .suffix(" dpi"),
+                        );
+                        if ui.small_button("150").clicked() {
+                            dialog.dpi = 150;
+                        }
+                        if ui.small_button("300").clicked() {
+                            dialog.dpi = 300;
+                        }
+                        if ui.small_button("600").clicked() {
+                            dialog.dpi = 600;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Цвет:");
+                        ui.radio_value(
+                            &mut dialog.color,
+                            ScanColor::Color,
+                            ScanColor::Color.label(),
+                        );
+                        ui.radio_value(&mut dialog.color, ScanColor::Gray, ScanColor::Gray.label());
+                    });
+                    if dialog
+                        .selected_source()
+                        .is_some_and(ScannerSource::supports_duplex)
+                    {
+                        ui.checkbox(&mut dialog.duplex, "Сканировать обе стороны");
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Страницы добавятся в список по окончании сканирования. \
+                             DPI скана сохраняется у страниц отдельно от общего DPI картинок.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let has_device = dialog.selected_device().is_some();
+                        if ui
+                            .add_enabled(has_device, egui::Button::new("Сканировать"))
+                            .clicked()
+                        {
+                            start_scan = true;
+                        }
+                        if ui.button("Обновить список").clicked() {
+                            refresh = true;
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            }
+        });
+        let close_on_backdrop = !dialog.just_opened;
+        dialog.just_opened = false;
+        if dialog.device_id != old_device || dialog.source_id != old_source {
+            dialog.normalize_selection();
+        }
+        self.scan_dialog = Some(dialog);
+        if start_scan {
+            self.begin_scan_from_dialog(ctx);
+            return;
+        }
+        if refresh {
+            if let Some(dialog) = self.scan_dialog.as_mut() {
+                dialog.begin_listing(ctx);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if cancel_scan
+            && let Some(job) = &self.scan_job
+            && let Some(control) = &job.control
+        {
+            control.cancel();
+        }
+        if close || (close_on_backdrop && !scanning && modal.should_close()) {
+            self.scan_dialog = None;
+        }
+    }
+
+    fn show_print_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(dialog) = self.print_dialog.as_mut() {
+            dialog.poll_listing();
+        }
+        let Some(mut dialog) = self.print_dialog.take() else {
+            return;
+        };
+        let total_pages = self.pages.len();
+        let has_pages = total_pages > 0;
+        let has_selection = !self.selection.is_empty();
+        let selected_count = self.selection.len();
+        let printing = self.print_job.is_some();
+        let mut print_now = false;
+        let mut close = false;
+        let mut refresh = false;
+        let mut properties = false;
+        let modal = egui::Modal::new(egui::Id::unique("print-modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Печать");
+            if dialog.listing.is_some() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Поиск принтеров в системе…");
+                });
+                ui.add_space(8.0);
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
+                return;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                "Печать через установленный в Windows принтер. Используются его текущие \
+                 параметры: бумага, ориентация, качество.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Принтер:");
+                let selected = dialog.printer.clone().unwrap_or_else(|| "—".to_owned());
+                egui::ComboBox::from_id_salt("print-printer")
+                    .selected_text(selected)
+                    .width(330.0)
+                    .show_ui(ui, |ui| {
+                        for printer in &dialog.printers {
+                            ui.selectable_value(
+                                &mut dialog.printer,
+                                Some(printer.clone()),
+                                printer,
+                            );
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        dialog.printer.is_some(),
+                        egui::Button::new("Свойства принтера…"),
+                    )
+                    .clicked()
+                {
+                    properties = true;
+                }
+                if ui.button("Обновить список").clicked() {
+                    refresh = true;
+                }
+            });
+            ui.add_space(6.0);
+            if has_selection {
+                ui.checkbox(
+                    &mut dialog.only_selected,
+                    format!("Только выделенные страницы ({selected_count})"),
+                );
+            } else {
+                dialog.only_selected = false;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Копий:");
+                ui.add(
+                    egui::DragValue::new(&mut dialog.copies)
+                        .range(1..=99)
+                        .speed(1.0),
+                );
+            });
+            let print_count = if dialog.only_selected {
+                selected_count
+            } else {
+                total_pages
+            };
+            ui.label(format!("К печати: {print_count} стр."));
+            if let Some(message) = &dialog.message {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), message);
+            }
+            if printing {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Предыдущее задание ещё отправляется…");
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let can_print = has_pages && dialog.printer.is_some() && !printing;
+                if ui
+                    .add_enabled(can_print, egui::Button::new("Печать"))
+                    .clicked()
+                {
+                    print_now = true;
+                }
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
+            });
+        });
+        let close_on_backdrop = !dialog.just_opened;
+        dialog.just_opened = false;
+        self.print_dialog = Some(dialog);
+        if properties {
+            self.open_printer_properties();
+        }
+        if refresh {
+            if let Some(dialog) = self.print_dialog.as_mut() {
+                dialog.begin_listing(ctx);
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if print_now {
+            self.start_print(ctx);
+            return;
+        }
+        if close || (close_on_backdrop && modal.should_close()) {
+            self.print_dialog = None;
+        }
+    }
+
     fn refresh_preview(&mut self, ctx: &egui::Context) {
         let key = self
             .selection
@@ -1208,6 +2128,13 @@ impl App {
         if !dropped.is_empty() {
             self.add_paths(dropped);
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Сканы и промежуточный PDF для печати живут только до закрытия окна.
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -1253,6 +2180,9 @@ fn draw_row_content(ui: &mut egui::Ui, index: usize, page: &PageRef, thumb: Thum
             PageSource::Image(_) => "IMG".to_owned(),
             PageSource::Pdf { page: number, .. } => format!("PDF · стр. {}", number + 1),
         };
+        if let Some(dpi) = page.dpi {
+            meta.push_str(&format!(" · {dpi} dpi"));
+        }
         if page.rotation != 0 {
             meta.push_str(&format!(" · {}°", page.rotation));
         }
@@ -1344,12 +2274,16 @@ impl eframe::App for App {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root_ui.ctx().clone();
         self.handle_dropped_files(&ctx);
+        self.poll_scan_job();
+        self.poll_print_job();
         let mut action = Action::None;
 
         // Горячие клавиши не должны перехватывать ввод в полях и работу
         // модальных окон. Сначала проверяем более специфичное сочетание.
         if self.crop_editor.is_none()
             && self.split_dialog.is_none()
+            && self.scan_dialog.is_none()
+            && self.print_dialog.is_none()
             && !ctx.egui_wants_keyboard_input()
         {
             let (redo, undo, select_all) = ctx.input_mut(|input| {
@@ -1390,6 +2324,14 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Добавить сканы…").clicked() {
                     action = Action::AddImages;
+                }
+                if cfg!(windows)
+                    && ui
+                        .add_enabled(self.scan_job.is_none(), egui::Button::new("Сканировать…"))
+                        .on_hover_text("Сканировать через сканер, установленный в Windows (WIA)")
+                        .clicked()
+                {
+                    action = Action::StartScan;
                 }
                 if ui.button("Добавить PDF…").clicked() {
                     action = Action::AddPdf;
@@ -1488,8 +2430,9 @@ impl eframe::App for App {
                         .suffix(" dpi"),
                 )
                 .on_hover_text(
-                    "Сколько пикселей изображения приходится на дюйм бумаги. \
-                     Сканы обычно 300 dpi, фото — 150 dpi.",
+                    "Сколько пикселей изображения приходится на дюйм бумаги для \
+                     картинок без собственного DPI. Отсканированные страницы \
+                     сохраняют DPI сканера.",
                 );
                 ui.checkbox(&mut self.compress_images, "JPEG-сжатие картинок")
                     .on_hover_text(
@@ -1508,6 +2451,17 @@ impl eframe::App for App {
                     .clicked()
                 {
                     action = Action::SaveSelected;
+                }
+                if cfg!(windows)
+                    && ui
+                        .add_enabled(
+                            has_pages && self.print_job.is_none(),
+                            egui::Button::new("Печать…"),
+                        )
+                        .on_hover_text("Напечатать страницы на принтере, установленном в Windows")
+                        .clicked()
+                {
+                    action = Action::StartPrint;
                 }
                 if ui
                     .add_enabled(has_pages, egui::Button::new("Разбить…"))
@@ -1686,7 +2640,13 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                     ui.label("Просмотр и сборка PDF из сканов, фотографий и готовых документов.");
                     ui.add_space(16.0);
-                    ui.label("1. Перетащите файлы в окно или нажмите «Добавить…».");
+                    if cfg!(windows) {
+                        ui.label(
+                            "1. Перетащите файлы в окно, нажмите «Добавить…» или «Сканировать…».",
+                        );
+                    } else {
+                        ui.label("1. Перетащите файлы в окно или нажмите «Добавить…».");
+                    }
                     ui.label("2. Выберите страницу слева — она появится здесь.");
                     ui.label("3. Перетащите страницы в списке, чтобы изменить порядок, и поверните нужные.");
                     ui.label("4. Нажмите «Сохранить PDF…».");
@@ -1865,6 +2825,11 @@ impl eframe::App for App {
         });
         self.show_crop_editor(&ctx);
         self.show_split_dialog(&ctx);
+        self.show_scan_dialog(&ctx);
+        self.show_print_dialog(&ctx);
+        if self.scan_job.is_some() || self.print_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 }
 
@@ -1889,7 +2854,13 @@ fn zoom_to_cursor(
 
 fn source_tooltip(page: &PageRef) -> String {
     match page.source() {
-        PageSource::Image(path) => format!("{}\nОдна страница-изображение", path.display()),
+        PageSource::Image(path) => {
+            let dpi = page
+                .dpi
+                .map(|dpi| format!("\nDPI страницы: {dpi}"))
+                .unwrap_or_default();
+            format!("{}\nОдна страница-изображение{dpi}", path.display())
+        }
         PageSource::Pdf { path, page } => {
             format!("{}\nСтраница {} готового PDF", path.display(), page + 1)
         }
@@ -1915,6 +2886,19 @@ mod tests {
             status: String::new(),
             image_dpi: 150.0,
             compress_images: true,
+            scan_dialog: None,
+            scan_job: None,
+            print_dialog: None,
+            print_job: None,
+            temp_dir: std::env::temp_dir().join(format!(
+                "pdf-stitch-app-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            )),
+            temp_seq: 0,
         }
     }
 
@@ -2124,6 +3108,17 @@ mod tests {
             ]
         );
         assert_eq!(app.selection.active(), Some(3));
+    }
+
+    #[test]
+    fn scanned_pages_keep_their_dpi_and_selection() {
+        let path = temp_png("scan-dpi");
+        let mut app = test_app(0);
+        app.add_paths_with_dpi([path.clone()], Some(300));
+        assert_eq!(app.pages.len(), 1);
+        assert_eq!(app.pages[0].dpi, Some(300));
+        assert_eq!(app.selection.active(), Some(0));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
