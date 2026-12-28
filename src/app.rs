@@ -504,6 +504,9 @@ pub struct App {
     /// Удаляется при закрытии приложения.
     temp_dir: PathBuf,
     temp_seq: u64,
+    /// На Windows окно создаётся скрытым и показывается после первого кадра,
+    /// чтобы не мелькало пустое чёрное окно во время инициализации wgpu.
+    window_shown: bool,
 }
 
 enum Action {
@@ -561,6 +564,7 @@ impl App {
             print_job: None,
             temp_dir,
             temp_seq: 0,
+            window_shown: false,
         };
         if !initial_paths.is_empty() {
             app.add_paths(initial_paths);
@@ -2312,6 +2316,11 @@ impl eframe::App for App {
         self.handle_dropped_files(&ctx);
         self.poll_scan_job();
         self.poll_print_job();
+        #[cfg(windows)]
+        {
+            handle_window_edges(&ctx);
+            show_window_title_bar(root_ui, &ctx);
+        }
         let mut action = Action::None;
 
         // Горячие клавиши не должны перехватывать ввод в полях и работу
@@ -2878,10 +2887,147 @@ impl eframe::App for App {
         self.show_split_dialog(&ctx);
         self.show_scan_dialog(&ctx);
         self.show_print_dialog(&ctx);
+        if !self.window_shown {
+            self.window_shown = true;
+            #[cfg(windows)]
+            {
+                // Первый кадр уже нарисован в скрытом окне — показываем его
+                // целиком, без чёрной вспышки.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         if self.scan_job.is_some() || self.print_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
+}
+
+/// На Windows окно рисует собственный заголовок вместо системного.
+///
+/// Размеры и края окна обрабатываются вручную: `with_decorations(false)`
+/// убирает системную рамку, включая полосы изменения размера.
+#[cfg(windows)]
+fn handle_window_edges(ctx: &egui::Context) {
+    let Some(pos) = ctx.pointer_latest_pos() else {
+        return;
+    };
+    let Some((direction, cursor)) = window_resize_direction(ctx, pos) else {
+        return;
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary)) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+    }
+}
+
+/// Направление изменения размера, если указатель у края окна.
+#[cfg(windows)]
+fn window_resize_direction(
+    ctx: &egui::Context,
+    pos: egui::Pos2,
+) -> Option<(egui::ResizeDirection, egui::CursorIcon)> {
+    use egui::{CursorIcon, ResizeDirection};
+
+    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+    if maximized {
+        return None;
+    }
+    let screen = ctx.content_rect();
+    if !screen.contains(pos) {
+        return None;
+    }
+    let edge = 5.0;
+    let left = pos.x <= screen.left() + edge;
+    let right = pos.x >= screen.right() - edge;
+    let top = pos.y <= screen.top() + edge;
+    let bottom = pos.y >= screen.bottom() - edge;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+        _ => None,
+    }
+}
+
+/// Собственная строка заголовка окна: перетаскивание, двойной клик и кнопки
+/// свернуть/развернуть/закрыть. Рисуется в клиентской области, поэтому видна
+/// и там, где система не отрисовывает системный заголовок.
+#[cfg(windows)]
+fn show_window_title_bar(root_ui: &mut egui::Ui, ctx: &egui::Context) {
+    const TITLE_BAR_HEIGHT: f32 = 32.0;
+
+    egui::Panel::top("window_title_bar")
+        .resizable(false)
+        .exact_size(TITLE_BAR_HEIGHT)
+        .frame(egui::Frame::NONE.fill(root_ui.visuals().panel_fill))
+        .show(root_ui, |ui| {
+            let rect = ui.max_rect();
+            let response = ui.interact(
+                rect,
+                egui::Id::unique("window-title-bar"),
+                egui::Sense::click_and_drag(),
+            );
+            let pressed_in_edge = ui
+                .input(|input| input.pointer.press_origin())
+                .is_some_and(|pos| window_resize_direction(ctx, pos).is_some());
+            if response.drag_started_by(egui::PointerButton::Primary) && !pressed_in_edge {
+                ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.double_clicked() {
+                let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+                ui.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
+            ui.painter().text(
+                egui::pos2(rect.left() + 12.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "PDF Stitch",
+                egui::FontId::proportional(14.0),
+                ui.visuals().text_color(),
+            );
+
+            let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(egui::vec2(8.0, 5.0)))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    if window_control_button(ui, "×", "Закрыть").clicked() {
+                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let tooltip = if maximized {
+                        "Восстановить"
+                    } else {
+                        "Развернуть"
+                    };
+                    if window_control_button(ui, "□", tooltip).clicked() {
+                        ui.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if window_control_button(ui, "—", "Свернуть").clicked() {
+                        ui.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                },
+            );
+
+            ui.painter().line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            );
+        });
+}
+
+#[cfg(windows)]
+fn window_control_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(glyph).size(16.0)).min_size(egui::vec2(32.0, 22.0)),
+    )
+    .on_hover_text(tooltip)
 }
 
 /// Масштаб в процентах от режима «вписать»: «вписать» — 100 %.
@@ -3000,6 +3146,7 @@ mod tests {
                     .unwrap_or(0)
             )),
             temp_seq: 0,
+            window_shown: false,
         }
     }
 
