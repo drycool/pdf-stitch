@@ -114,6 +114,9 @@ pub fn build_pdf(
                 page_ids.push(page_id);
             }
             PageSource::Pdf { path, page: index } => {
+                if page.crop.is_some() {
+                    return Err(error("Кадрирование страниц готового PDF не поддерживается"));
+                }
                 if !sources.contains_key(path) {
                     let source = SourcePdf::load(path)?;
                     sources.insert(path.clone(), source);
@@ -228,6 +231,14 @@ fn append_image_page(
     options: &BuildOptions,
 ) -> Result<ObjectId, BuildError> {
     let image = open_image(path)?;
+    let image = match page.crop {
+        Some(crop) if !crop.is_full() => {
+            let (width, height) = image.dimensions();
+            let (x, y, width, height) = crop.pixel_box(width, height);
+            image.crop_imm(x, y, width, height)
+        }
+        _ => image,
+    };
     let image = rotate_image(image, page.rotation);
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
@@ -788,6 +799,47 @@ mod tests {
         assert_eq!(box_array[2].as_float().unwrap(), 50.0);
         assert_eq!(box_array[3].as_float().unwrap(), 100.0);
         assert!(page.get(b"Rotate").is_err());
+    }
+
+    #[test]
+    fn crop_on_pdf_page_is_rejected() {
+        let dir = unique_dir("pdf-crop");
+        let source = dir.join("source.pdf");
+        make_pdf(&source, [0, 0, 200, 300], false, 0);
+        let mut page = PageRef::pdf(&source, 0);
+        page.crop = Some(crate::model::CropRect::from_fractions(0.0, 0.0, 0.5, 1.0));
+        let output = dir.join("out.pdf");
+        let error = build_pdf(&[page], &BuildOptions::default(), &output).unwrap_err();
+        assert!(error.to_string().contains("Кадрирование"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn image_crop_shrinks_page_and_keeps_dpi() {
+        let dir = unique_dir("crop");
+        let image_path = dir.join("page.png");
+        RgbImage::from_pixel(100, 100, Rgb([0, 128, 0]))
+            .save(&image_path)
+            .unwrap();
+        let output = dir.join("out.pdf");
+
+        let mut page = PageRef::image(&image_path);
+        page.crop = Some(crate::model::CropRect::from_fractions(0.0, 0.0, 0.5, 1.0));
+        page.rotate_cw();
+        let options = BuildOptions {
+            image_dpi: 72.0,
+            compress_images: false,
+            ..Default::default()
+        };
+        build_pdf(&[page], &options, &output).unwrap();
+
+        let doc = Document::load(&output).unwrap();
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let box_array = page.get(b"MediaBox").unwrap().as_array().unwrap();
+        // Кадр 50x100 пикселей при 72 dpi, затем поворот — 100x50 pt.
+        assert_eq!(box_array[2].as_float().unwrap(), 100.0);
+        assert_eq!(box_array[3].as_float().unwrap(), 50.0);
     }
 
     #[test]

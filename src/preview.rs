@@ -9,22 +9,47 @@ use std::path::Path;
 
 use eframe::egui;
 
-use crate::model::PageRef;
+use crate::model::{CropRect, PageRef};
 
 /// Максимальная сторона превью в пикселях. Этого достаточно для окна,
 /// а память и время рендера остаются предсказуемыми.
 const PREVIEW_MAX_SIDE: f32 = 1600.0;
 
+/// Максимальная сторона миниатюры для списка страниц. Рендер идёт тем же
+/// путём, что и превью, но с меньшим масштабом: список не обязан читать
+/// каждую страницу в полном размере.
+const THUMBNAIL_MAX_SIDE: f32 = 144.0;
+
 pub fn preview_page(page: &PageRef) -> Result<egui::ColorImage, String> {
+    render_page(page, PREVIEW_MAX_SIDE)
+}
+
+/// Уменьшенная копия страницы для списка. Учитывает поворот страницы, как и
+/// большое превью, поэтому миниатюра и превью всегда совпадают.
+pub fn thumbnail_page(page: &PageRef) -> Result<egui::ColorImage, String> {
+    render_page(page, THUMBNAIL_MAX_SIDE)
+}
+
+fn render_page(page: &PageRef, max_side: f32) -> Result<egui::ColorImage, String> {
     match page.source() {
-        crate::model::PageSource::Image(path) => preview_image(path, page.rotation),
+        crate::model::PageSource::Image(path) => {
+            preview_image(path, page.rotation, page.crop, max_side)
+        }
         crate::model::PageSource::Pdf { path, page: index } => {
-            preview_pdf_page(path, *index, page.rotation)
+            if page.crop.is_some() {
+                return Err("Кадрирование страниц готового PDF не поддерживается".to_owned());
+            }
+            preview_pdf_page(path, *index, page.rotation, max_side)
         }
     }
 }
 
-fn preview_image(path: &Path, rotation: u16) -> Result<egui::ColorImage, String> {
+fn preview_image(
+    path: &Path,
+    rotation: u16,
+    crop: Option<CropRect>,
+    max_side: f32,
+) -> Result<egui::ColorImage, String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| format!("Не удалось открыть «{}»: {e}", path.display()))?
         .with_guessed_format()
@@ -32,13 +57,20 @@ fn preview_image(path: &Path, rotation: u16) -> Result<egui::ColorImage, String>
     let image = reader
         .decode()
         .map_err(|e| format!("Не удалось декодировать «{}»: {e}", path.display()))?;
+    let image = match crop {
+        Some(crop) if !crop.is_full() => {
+            let (x, y, width, height) = crop.pixel_box(image.width(), image.height());
+            image.crop_imm(x, y, width, height)
+        }
+        _ => image,
+    };
     let image = match rotation % 360 {
         90 => image.rotate90(),
         180 => image.rotate180(),
         270 => image.rotate270(),
         _ => image,
     };
-    let image = image.thumbnail(PREVIEW_MAX_SIDE as u32, PREVIEW_MAX_SIDE as u32);
+    let image = image.thumbnail(max_side as u32, max_side as u32);
     let rgb = flatten_to_rgb(&image);
     let (width, height) = (image.width() as usize, image.height() as usize);
     Ok(egui::ColorImage::from_rgb([width, height], &rgb))
@@ -48,6 +80,7 @@ fn preview_pdf_page(
     path: &Path,
     page_index: u32,
     rotation: u16,
+    max_side: f32,
 ) -> Result<egui::ColorImage, String> {
     use hayro::hayro_interpret::InterpreterSettings;
     use hayro::vello_cpu::color::palette::css::WHITE;
@@ -64,7 +97,7 @@ fn preview_pdf_page(
 
     let (width, height) = page.render_dimensions();
     let longest = width.max(height).max(1.0);
-    let scale = (PREVIEW_MAX_SIDE / longest).clamp(0.05, 2.0);
+    let scale = (max_side / longest).clamp(0.02, 2.0);
 
     let cache = RenderCache::new();
     let pixmap = render(
@@ -147,6 +180,7 @@ pub fn rotate_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Rgb, RgbImage};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -201,6 +235,39 @@ mod tests {
         let image = preview_page(&PageRef::pdf(&path, 0)).unwrap();
         // Масштаб ограничен двойным увеличением: 200×300 pt → 400×600 px.
         assert_eq!(image.resolution(), [400, 600]);
+    }
+
+    #[test]
+    fn thumbnail_is_smaller_than_preview() {
+        let path = unique_pdf("thumbnail", [0, 0, 200, 300]);
+        let page = PageRef::pdf(&path, 0);
+        let thumbnail = thumbnail_page(&page).unwrap();
+        assert_eq!(thumbnail.resolution(), [96, 144]);
+        let preview = preview_page(&page).unwrap();
+        assert_eq!(preview.resolution(), [400, 600]);
+    }
+
+    #[test]
+    fn image_crop_changes_preview_aspect_ratio() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pdf-stitch-preview-crop-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan.png");
+        RgbImage::from_pixel(400, 200, Rgb([10, 20, 30]))
+            .save(&path)
+            .unwrap();
+
+        let mut page = PageRef::image(&path);
+        assert_eq!(preview_page(&page).unwrap().resolution(), [1600, 800]);
+        // Левая половина изображения 400x200 — квадрат 200x200.
+        page.crop = Some(CropRect::from_fractions(0.0, 0.0, 0.5, 1.0));
+        assert_eq!(preview_page(&page).unwrap().resolution(), [1600, 1600]);
     }
 
     #[test]
